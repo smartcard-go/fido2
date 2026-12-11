@@ -1,16 +1,14 @@
-// Package cli implements the general-purpose fido2 CLI for any FIDO/CTAP
+// Package cli implements a simple, idiomatic Cobra CLI for any FIDO/CTAP
 // security key (CTAP 1.0/U2F, CTAP 2.0, CTAP 2.1-PRE, CTAP 2.1, and CTAP 2.2)
 // over USB HID or ISO/IEC 7816-4 NFC.
 package cli
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
-	"os/signal"
 	"strings"
 	"sync"
 
@@ -24,10 +22,9 @@ import (
 
 // App holds runtime configuration and I/O streams for one fido2 CLI run.
 type App struct {
-	In  io.Reader
-	Out io.Writer
-	Err io.Writer
-
+	In         io.Reader
+	Out        io.Writer
+	Err        io.Writer
 	Prompter   termio.Prompter
 	IsTerminal func(io.Writer) bool
 
@@ -35,7 +32,6 @@ type App struct {
 	ConfigUsed string
 	Device     string
 	Transport  string
-	JSON       bool
 	Verbose    bool
 }
 
@@ -50,20 +46,9 @@ func NewApp() *App {
 	}
 }
 
-// Main runs the fido2 CLI with SIGINT cancellation and returns the process exit code.
+// Main runs the fido2 CLI with SIGINT cancellation and returns the exit code.
 func Main(args []string) int {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
-	defer stop()
-
-	app := NewApp()
-	err := app.Run(ctx, args)
-	if err == nil {
-		return clierr.ExitOK
-	}
-	if errors.Is(err, cobrax.ErrHelpShown) {
-		return clierr.ExitUsage
-	}
-	return clierr.ExitCode(err, classifyError)
+	return cobrax.Main(NewApp().rootCmd(), args, classifyError)
 }
 
 func classifyError(err error) (int, bool) {
@@ -73,7 +58,8 @@ func classifyError(err error) (int, bool) {
 	var se ctap.StatusError
 	if errors.As(err, &se) {
 		switch byte(se) {
-		case ctap.StatusPINInvalid, ctap.StatusPINBlocked, ctap.StatusPINAuthInvalid, ctap.StatusPINAuthBlocked, ctap.StatusPINRequired, ctap.StatusUVInvalid, ctap.StatusUVBlocked:
+		case ctap.StatusPINInvalid, ctap.StatusPINBlocked, ctap.StatusPINAuthInvalid,
+			ctap.StatusPINAuthBlocked, ctap.StatusPINRequired, ctap.StatusUVInvalid, ctap.StatusUVBlocked:
 			return clierr.ExitAuth, true
 		}
 	}
@@ -106,7 +92,6 @@ func (a *App) rootCmd() *cobra.Command {
 	pf.StringVar(&a.ConfigFile, "config", "", "config file path (YAML, TOML, or JSON)")
 	pf.StringVarP(&a.Device, "device", "d", "", "authenticator index, path, product name, or reader name")
 	pf.StringVarP(&a.Transport, "transport", "t", "auto", "transport: auto, hid, or nfc")
-	pf.BoolVar(&a.JSON, "json", false, "emit machine-readable JSON output")
 	pf.BoolVarP(&a.Verbose, "verbose", "v", false, "show extra details")
 
 	root.AddCommand(
@@ -129,15 +114,6 @@ func (a *App) rootCmd() *cobra.Command {
 	attachExamples(root)
 	cobrax.ApplyNoFileCompletions(root)
 	return root
-}
-
-func (a *App) report(v any, text func(io.Writer) error) error {
-	if a.JSON {
-		enc := json.NewEncoder(a.Out)
-		enc.SetIndent("", "  ")
-		return enc.Encode(v)
-	}
-	return text(a.Out)
 }
 
 func (a *App) transportKind() (ctap.TransportKind, error) {
@@ -178,18 +154,4 @@ func (a *App) withClient(ctx context.Context, fn func(ctap.DeviceDescriptor, *ct
 	return ctap.WithDescriptor(ctx, desc, func(c *ctap.Client) error {
 		return fn(desc, c)
 	}, hidOpt)
-}
-
-func (a *App) confirm(force bool, question string) error {
-	if force {
-		return nil
-	}
-	if !a.Prompter.AskConfirm(question) {
-		return clierr.Usage("aborted")
-	}
-	return nil
-}
-
-func (a *App) askPIN(env, prompt string) ([]byte, error) {
-	return a.Prompter.Secret(env, prompt)
 }

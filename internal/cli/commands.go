@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
-	"io"
 	"strconv"
 	"strings"
 
@@ -31,22 +30,20 @@ func (a *App) listCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return a.report(devs, func(w io.Writer) error {
-				if len(devs) == 0 {
-					_, err := fmt.Fprintln(w, "no FIDO authenticators found")
-					return err
+			if len(devs) == 0 {
+				_, err := fmt.Fprintln(cmd.OutOrStdout(), "no FIDO authenticators found")
+				return err
+			}
+			s := sheet.New(cmd.OutOrStdout())
+			s.Header("#", "transport", "id", "name", "path")
+			for _, d := range devs {
+				id := "-"
+				if d.VendorID != 0 || d.ProductID != 0 {
+					id = fmt.Sprintf("%04x:%04x", d.VendorID, d.ProductID)
 				}
-				s := sheet.New(w)
-				s.Header("#", "transport", "id", "name", "path")
-				for _, d := range devs {
-					id := "-"
-					if d.VendorID != 0 || d.ProductID != 0 {
-						id = fmt.Sprintf("%04x:%04x", d.VendorID, d.ProductID)
-					}
-					s.Row(strconv.Itoa(d.Index), string(d.Transport), id, d.Name, d.Path)
-				}
-				return s.Flush()
-			})
+				s.Row(strconv.Itoa(d.Index), string(d.Transport), id, d.Name, d.Path)
+			}
+			return s.Flush()
 		},
 	}
 }
@@ -57,25 +54,13 @@ func (a *App) infoCmd() *cobra.Command {
 		Short: "show authenticator info across CTAP 1.0, 2.0, 2.1, and 2.2",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			var out struct {
-				Device ctap.DeviceDescriptor  `json:"device"`
-				Info   *ctap.AuthenticatorInfo `json:"info"`
-			}
-			if err := a.withClient(cmd.Context(), func(desc ctap.DeviceDescriptor, c *ctap.Client) error {
-				info, err := c.GetInfo(cmd.Context())
+			return a.withClient(cmd.Context(), func(desc ctap.DeviceDescriptor, c *ctap.Client) error {
+				i, err := c.GetInfo(cmd.Context())
 				if err != nil {
 					return err
 				}
-				out.Device = desc
-				out.Info = info
-				return nil
-			}); err != nil {
-				return err
-			}
-			return a.report(&out, func(w io.Writer) error {
-				i := out.Info
-				s := sheet.New(w)
-				s.Row("Device", fmt.Sprintf("%s (%s)", out.Device.Name, out.Device.Transport))
+				s := sheet.New(cmd.OutOrStdout())
+				s.Row("Device", fmt.Sprintf("%s (%s)", desc.Name, desc.Transport))
 				s.Row("AAGUID", i.AAGUIDString())
 				s.Row("Versions", strings.Join(i.Versions, ", "))
 				if len(i.Extensions) > 0 {
@@ -124,22 +109,16 @@ func (a *App) winkCmd() *cobra.Command {
 		Short:   "blink (CTAPHID_WINK) or prompt touch (CTAP 2.1 Selection) to identify a token",
 		Args:    cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			var name string
-			if err := a.withClient(cmd.Context(), func(desc ctap.DeviceDescriptor, c *ctap.Client) error {
-				name = desc.Name
-				return c.Wink(cmd.Context())
-			}); err != nil {
-				return err
-			}
-			return a.Report(map[string]string{"winked": name}, func(w io.Writer) error {
-				_, err := fmt.Fprintf(w, "signaled %s\n", name)
+			return a.withClient(cmd.Context(), func(desc ctap.DeviceDescriptor, c *ctap.Client) error {
+				if err := c.Wink(cmd.Context()); err != nil {
+					return err
+				}
+				_, err := fmt.Fprintf(cmd.OutOrStdout(), "signaled %s\n", desc.Name)
 				return err
 			})
 		},
 	}
 }
-
-func (a *App) Report(v any, text func(io.Writer) error) error { return a.report(v, text) }
 
 func (a *App) pinCmd() *cobra.Command {
 	cmd := &cobra.Command{
@@ -151,17 +130,12 @@ func (a *App) pinCmd() *cobra.Command {
 		Short: "show remaining PIN retry attempts",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			var retries int
-			var powerCycle bool
-			if err := a.withClient(cmd.Context(), func(_ ctap.DeviceDescriptor, c *ctap.Client) error {
-				var err error
-				retries, powerCycle, err = c.GetPINRetries(cmd.Context())
-				return err
-			}); err != nil {
-				return err
-			}
-			return a.report(map[string]any{"retries": retries, "power_cycle_required": powerCycle}, func(w io.Writer) error {
-				_, err := fmt.Fprintf(w, "PIN retries remaining: %d\n", retries)
+			return a.withClient(cmd.Context(), func(_ ctap.DeviceDescriptor, c *ctap.Client) error {
+				retries, _, err := c.GetPINRetries(cmd.Context())
+				if err != nil {
+					return err
+				}
+				_, err = fmt.Fprintf(cmd.OutOrStdout(), "PIN retries remaining: %d\n", retries)
 				return err
 			})
 		},
@@ -171,16 +145,12 @@ func (a *App) pinCmd() *cobra.Command {
 		Short: "show remaining built-in user verification (biometric) retries",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			var retries int
-			if err := a.withClient(cmd.Context(), func(_ ctap.DeviceDescriptor, c *ctap.Client) error {
-				var err error
-				retries, err = c.GetUVRetries(cmd.Context())
-				return err
-			}); err != nil {
-				return err
-			}
-			return a.report(map[string]int{"uv_retries": retries}, func(w io.Writer) error {
-				_, err := fmt.Fprintf(w, "UV retries remaining: %d\n", retries)
+			return a.withClient(cmd.Context(), func(_ ctap.DeviceDescriptor, c *ctap.Client) error {
+				retries, err := c.GetUVRetries(cmd.Context())
+				if err != nil {
+					return err
+				}
+				_, err = fmt.Fprintf(cmd.OutOrStdout(), "UV retries remaining: %d\n", retries)
 				return err
 			})
 		},
@@ -190,18 +160,16 @@ func (a *App) pinCmd() *cobra.Command {
 		Short: "set an initial FIDO2 PIN",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			next, err := a.askPIN("FIDO2_NEW_PIN", "New FIDO2 PIN: ")
+			next, err := a.Prompter.NewSecret("FIDO2_NEW_PIN", "New FIDO2 PIN: ")
 			if err != nil {
 				return err
 			}
 			defer clear(next)
-			if err := a.withClient(cmd.Context(), func(_ ctap.DeviceDescriptor, c *ctap.Client) error {
-				return c.SetPIN(cmd.Context(), next)
-			}); err != nil {
-				return err
-			}
-			return a.report(map[string]bool{"pin_set": true}, func(w io.Writer) error {
-				_, err := fmt.Fprintln(w, "FIDO2 PIN set")
+			return a.withClient(cmd.Context(), func(_ ctap.DeviceDescriptor, c *ctap.Client) error {
+				if err := c.SetPIN(cmd.Context(), next); err != nil {
+					return err
+				}
+				_, err := fmt.Fprintln(cmd.OutOrStdout(), "FIDO2 PIN set")
 				return err
 			})
 		},
@@ -211,27 +179,26 @@ func (a *App) pinCmd() *cobra.Command {
 		Short: "change an existing FIDO2 PIN",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			cur, err := a.askPIN("FIDO2_PIN", "Current FIDO2 PIN: ")
+			cur, err := a.Prompter.Secret("FIDO2_PIN", "Current FIDO2 PIN: ")
 			if err != nil {
 				return err
 			}
 			defer clear(cur)
-			next, err := a.askPIN("FIDO2_NEW_PIN", "New FIDO2 PIN: ")
+			next, err := a.Prompter.NewSecret("FIDO2_NEW_PIN", "New FIDO2 PIN: ")
 			if err != nil {
 				return err
 			}
 			defer clear(next)
-			if err := a.withClient(cmd.Context(), func(_ ctap.DeviceDescriptor, c *ctap.Client) error {
-				return c.ChangePIN(cmd.Context(), cur, next)
-			}); err != nil {
-				return err
-			}
-			return a.report(map[string]bool{"pin_changed": true}, func(w io.Writer) error {
-				_, err := fmt.Fprintln(w, "FIDO2 PIN changed")
+			return a.withClient(cmd.Context(), func(_ ctap.DeviceDescriptor, c *ctap.Client) error {
+				if err := c.ChangePIN(cmd.Context(), cur, next); err != nil {
+					return err
+				}
+				_, err := fmt.Fprintln(cmd.OutOrStdout(), "FIDO2 PIN changed")
 				return err
 			})
 		},
 	})
+
 	var (
 		rpIDs       []string
 		forceChange bool
@@ -246,26 +213,26 @@ func (a *App) pinCmd() *cobra.Command {
 			if err != nil || n < 4 || n > 63 {
 				return clierr.Usage("minimum PIN length must be 4..63")
 			}
-			pin, err := a.askPIN("FIDO2_PIN", "FIDO2 PIN: ")
+			pin, err := a.Prompter.Secret("FIDO2_PIN", "FIDO2 PIN: ")
 			if err != nil {
 				return err
 			}
 			defer clear(pin)
-			if err := a.withClient(cmd.Context(), func(_ ctap.DeviceDescriptor, c *ctap.Client) error {
+			return a.withClient(cmd.Context(), func(_ ctap.DeviceDescriptor, c *ctap.Client) error {
 				tok, err := c.GetPINToken(cmd.Context(), pin, ctap.PermAuthenticatorConfig, "")
 				if err != nil {
 					return err
 				}
 				defer tok.Clear()
 				if complexity {
-					return c.SetPINComplexityPolicy(cmd.Context(), tok, uint(n), true, forceChange)
+					err = c.SetPINComplexityPolicy(cmd.Context(), tok, uint(n), true, forceChange)
+				} else {
+					err = c.SetMinPINLength(cmd.Context(), tok, uint(n), rpIDs, forceChange)
 				}
-				return c.SetMinPINLength(cmd.Context(), tok, uint(n), rpIDs, forceChange)
-			}); err != nil {
-				return err
-			}
-			return a.report(map[string]any{"min_pin_length": n, "complexity": complexity, "force_change": forceChange}, func(w io.Writer) error {
-				_, err := fmt.Fprintf(w, "minimum PIN length set to %d\n", n)
+				if err != nil {
+					return err
+				}
+				_, err = fmt.Fprintf(cmd.OutOrStdout(), "minimum PIN length set to %d\n", n)
 				return err
 			})
 		},
@@ -288,25 +255,22 @@ func (a *App) credentialsCmd() *cobra.Command {
 		Short: "show discoverable credential storage counts",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			pin, err := a.askPIN("FIDO2_PIN", "FIDO2 PIN: ")
+			pin, err := a.Prompter.Secret("FIDO2_PIN", "FIDO2 PIN: ")
 			if err != nil {
 				return err
 			}
 			defer clear(pin)
-			var meta *ctap.CredentialMetadata
-			if err := a.withClient(cmd.Context(), func(_ ctap.DeviceDescriptor, c *ctap.Client) error {
+			return a.withClient(cmd.Context(), func(_ ctap.DeviceDescriptor, c *ctap.Client) error {
 				tok, err := c.GetPINToken(cmd.Context(), pin, ctap.PermCredentialManagement, "")
 				if err != nil {
 					return err
 				}
 				defer tok.Clear()
-				meta, err = c.CredentialMetadata(cmd.Context(), tok)
-				return err
-			}); err != nil {
-				return err
-			}
-			return a.report(meta, func(w io.Writer) error {
-				s := sheet.New(w)
+				meta, err := c.CredentialMetadata(cmd.Context(), tok)
+				if err != nil {
+					return err
+				}
+				s := sheet.New(cmd.OutOrStdout())
 				s.Row("Existing passkeys", strconv.FormatUint(uint64(meta.ExistingResidentCredentials), 10))
 				s.Row("Remaining slots", strconv.FormatUint(uint64(meta.MaxPossibleRemainingCreds), 10))
 				return s.Flush()
@@ -318,29 +282,26 @@ func (a *App) credentialsCmd() *cobra.Command {
 		Short: "list all stored discoverable credentials",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			pin, err := a.askPIN("FIDO2_PIN", "FIDO2 PIN: ")
+			pin, err := a.Prompter.Secret("FIDO2_PIN", "FIDO2 PIN: ")
 			if err != nil {
 				return err
 			}
 			defer clear(pin)
-			var creds []ctap.DiscoverableCredential
-			if err := a.withClient(cmd.Context(), func(_ ctap.DeviceDescriptor, c *ctap.Client) error {
+			return a.withClient(cmd.Context(), func(_ ctap.DeviceDescriptor, c *ctap.Client) error {
 				tok, err := c.GetPINToken(cmd.Context(), pin, ctap.PermCredentialManagement, "")
 				if err != nil {
 					return err
 				}
 				defer tok.Clear()
-				creds, err = c.ListCredentials(cmd.Context(), tok)
-				return err
-			}); err != nil {
-				return err
-			}
-			return a.report(creds, func(w io.Writer) error {
-				if len(creds) == 0 {
-					_, err := fmt.Fprintln(w, "no discoverable credentials stored")
+				creds, err := c.ListCredentials(cmd.Context(), tok)
+				if err != nil {
 					return err
 				}
-				s := sheet.New(w)
+				if len(creds) == 0 {
+					_, err := fmt.Fprintln(cmd.OutOrStdout(), "no discoverable credentials stored")
+					return err
+				}
+				s := sheet.New(cmd.OutOrStdout())
 				s.Header("rp", "user", "credential id")
 				for _, cr := range creds {
 					u := cr.User.Name
@@ -364,26 +325,24 @@ func (a *App) credentialsCmd() *cobra.Command {
 			if err != nil || len(id) == 0 {
 				return clierr.Usage("invalid hex credential ID %q", args[0])
 			}
-			if err := a.confirm(force, fmt.Sprintf("Delete credential %s?", args[0])); err != nil {
+			if err := a.Prompter.Confirm(force, fmt.Sprintf("Delete credential %s?", args[0])); err != nil {
 				return err
 			}
-			pin, err := a.askPIN("FIDO2_PIN", "FIDO2 PIN: ")
+			pin, err := a.Prompter.Secret("FIDO2_PIN", "FIDO2 PIN: ")
 			if err != nil {
 				return err
 			}
 			defer clear(pin)
-			if err := a.withClient(cmd.Context(), func(_ ctap.DeviceDescriptor, c *ctap.Client) error {
+			return a.withClient(cmd.Context(), func(_ ctap.DeviceDescriptor, c *ctap.Client) error {
 				tok, err := c.GetPINToken(cmd.Context(), pin, ctap.PermCredentialManagement, "")
 				if err != nil {
 					return err
 				}
 				defer tok.Clear()
-				return c.DeleteCredential(cmd.Context(), tok, id)
-			}); err != nil {
-				return err
-			}
-			return a.report(map[string]string{"deleted": args[0]}, func(w io.Writer) error {
-				_, err := fmt.Fprintf(w, "deleted credential %s\n", args[0])
+				if err := c.DeleteCredential(cmd.Context(), tok, id); err != nil {
+					return err
+				}
+				_, err = fmt.Fprintf(cmd.OutOrStdout(), "deleted credential %s\n", args[0])
 				return err
 			})
 		},
@@ -404,27 +363,25 @@ func (a *App) credentialsCmd() *cobra.Command {
 			if err != nil || len(id) == 0 {
 				return clierr.Usage("invalid hex credential ID %q", args[0])
 			}
-			pin, err := a.askPIN("FIDO2_PIN", "FIDO2 PIN: ")
+			pin, err := a.Prompter.Secret("FIDO2_PIN", "FIDO2 PIN: ")
 			if err != nil {
 				return err
 			}
 			defer clear(pin)
-			if err := a.withClient(cmd.Context(), func(_ ctap.DeviceDescriptor, c *ctap.Client) error {
+			return a.withClient(cmd.Context(), func(_ ctap.DeviceDescriptor, c *ctap.Client) error {
 				tok, err := c.GetPINToken(cmd.Context(), pin, ctap.PermCredentialManagement, "")
 				if err != nil {
 					return err
 				}
 				defer tok.Clear()
-				return c.UpdateUserInformation(cmd.Context(), tok, id, ctap.UserEntity{
+				if err := c.UpdateUserInformation(cmd.Context(), tok, id, ctap.UserEntity{
 					ID:          id,
 					Name:        userName,
 					DisplayName: displayName,
-				})
-			}); err != nil {
-				return err
-			}
-			return a.report(map[string]string{"updated": args[0]}, func(w io.Writer) error {
-				_, err := fmt.Fprintf(w, "updated user info on credential %s\n", args[0])
+				}); err != nil {
+					return err
+				}
+				_, err = fmt.Fprintf(cmd.OutOrStdout(), "updated user info on credential %s\n", args[0])
 				return err
 			})
 		},
@@ -445,16 +402,12 @@ func (a *App) bioCmd() *cobra.Command {
 		Short: "show biometric fingerprint sensor capabilities",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			var info *ctap.FingerprintSensorInfo
-			if err := a.withClient(cmd.Context(), func(_ ctap.DeviceDescriptor, c *ctap.Client) error {
-				var err error
-				info, err = c.GetFingerprintSensorInfo(cmd.Context())
-				return err
-			}); err != nil {
-				return err
-			}
-			return a.report(info, func(w io.Writer) error {
-				s := sheet.New(w)
+			return a.withClient(cmd.Context(), func(_ ctap.DeviceDescriptor, c *ctap.Client) error {
+				info, err := c.GetFingerprintSensorInfo(cmd.Context())
+				if err != nil {
+					return err
+				}
+				s := sheet.New(cmd.OutOrStdout())
 				s.Row("Modality", strconv.FormatUint(uint64(info.Modality), 10))
 				s.Row("Samples required", strconv.FormatUint(uint64(info.MaxCaptureSamplesRequired), 10))
 				if info.MaxTemplateFriendlyNameBytes > 0 {
@@ -469,29 +422,26 @@ func (a *App) bioCmd() *cobra.Command {
 		Short: "list enrolled fingerprint templates",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			pin, err := a.askPIN("FIDO2_PIN", "FIDO2 PIN: ")
+			pin, err := a.Prompter.Secret("FIDO2_PIN", "FIDO2 PIN: ")
 			if err != nil {
 				return err
 			}
 			defer clear(pin)
-			var tmpls []ctap.BioTemplate
-			if err := a.withClient(cmd.Context(), func(_ ctap.DeviceDescriptor, c *ctap.Client) error {
+			return a.withClient(cmd.Context(), func(_ ctap.DeviceDescriptor, c *ctap.Client) error {
 				tok, err := c.GetPINToken(cmd.Context(), pin, ctap.PermBioEnrollment, "")
 				if err != nil {
 					return err
 				}
 				defer tok.Clear()
-				tmpls, err = c.EnumerateEnrollments(cmd.Context(), tok)
-				return err
-			}); err != nil {
-				return err
-			}
-			return a.report(tmpls, func(w io.Writer) error {
-				if len(tmpls) == 0 {
-					_, err := fmt.Fprintln(w, "no fingerprints enrolled")
+				tmpls, err := c.EnumerateEnrollments(cmd.Context(), tok)
+				if err != nil {
 					return err
 				}
-				s := sheet.New(w)
+				if len(tmpls) == 0 {
+					_, err := fmt.Fprintln(cmd.OutOrStdout(), "no fingerprints enrolled")
+					return err
+				}
+				s := sheet.New(cmd.OutOrStdout())
 				s.Header("id", "name")
 				for _, t := range tmpls {
 					s.Row(hex.EncodeToString(t.ID), t.FriendlyName)
@@ -506,13 +456,12 @@ func (a *App) bioCmd() *cobra.Command {
 		Short: "enroll a new fingerprint template",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			pin, err := a.askPIN("FIDO2_PIN", "FIDO2 PIN: ")
+			pin, err := a.Prompter.Secret("FIDO2_PIN", "FIDO2 PIN: ")
 			if err != nil {
 				return err
 			}
 			defer clear(pin)
-			var tid []byte
-			if err := a.withClient(cmd.Context(), func(_ ctap.DeviceDescriptor, c *ctap.Client) error {
+			return a.withClient(cmd.Context(), func(_ ctap.DeviceDescriptor, c *ctap.Client) error {
 				tok, err := c.GetPINToken(cmd.Context(), pin, ctap.PermBioEnrollment, "")
 				if err != nil {
 					return err
@@ -522,7 +471,7 @@ func (a *App) bioCmd() *cobra.Command {
 				if err != nil {
 					return err
 				}
-				tid = res.TemplateID
+				tid := res.TemplateID
 				for res.RemainingSamples > 0 {
 					res, err = c.EnrollCaptureNextSample(cmd.Context(), tok, tid, 15000)
 					if err != nil {
@@ -530,14 +479,11 @@ func (a *App) bioCmd() *cobra.Command {
 					}
 				}
 				if enrollName != "" {
-					return c.SetBioFriendlyName(cmd.Context(), tok, tid, enrollName)
+					if err := c.SetBioFriendlyName(cmd.Context(), tok, tid, enrollName); err != nil {
+						return err
+					}
 				}
-				return nil
-			}); err != nil {
-				return err
-			}
-			return a.report(map[string]string{"template_id": hex.EncodeToString(tid), "name": enrollName}, func(w io.Writer) error {
-				_, err := fmt.Fprintf(w, "enrolled fingerprint %s\n", hex.EncodeToString(tid))
+				_, err = fmt.Fprintf(cmd.OutOrStdout(), "enrolled fingerprint %s\n", hex.EncodeToString(tid))
 				return err
 			})
 		},
@@ -554,7 +500,7 @@ func (a *App) bioCmd() *cobra.Command {
 			if err != nil || len(tid) == 0 {
 				return clierr.Usage("invalid hex template ID %q", args[0])
 			}
-			pin, err := a.askPIN("FIDO2_PIN", "FIDO2 PIN: ")
+			pin, err := a.Prompter.Secret("FIDO2_PIN", "FIDO2 PIN: ")
 			if err != nil {
 				return err
 			}
@@ -565,7 +511,11 @@ func (a *App) bioCmd() *cobra.Command {
 					return err
 				}
 				defer tok.Clear()
-				return c.SetBioFriendlyName(cmd.Context(), tok, tid, args[1])
+				if err := c.SetBioFriendlyName(cmd.Context(), tok, tid, args[1]); err != nil {
+					return err
+				}
+				_, err = fmt.Fprintf(cmd.OutOrStdout(), "renamed fingerprint %s to %q\n", args[0], args[1])
+				return err
 			})
 		},
 	})
@@ -580,10 +530,10 @@ func (a *App) bioCmd() *cobra.Command {
 			if err != nil || len(tid) == 0 {
 				return clierr.Usage("invalid hex template ID %q", args[0])
 			}
-			if err := a.confirm(force, fmt.Sprintf("Delete fingerprint template %s?", args[0])); err != nil {
+			if err := a.Prompter.Confirm(force, fmt.Sprintf("Delete fingerprint template %s?", args[0])); err != nil {
 				return err
 			}
-			pin, err := a.askPIN("FIDO2_PIN", "FIDO2 PIN: ")
+			pin, err := a.Prompter.Secret("FIDO2_PIN", "FIDO2 PIN: ")
 			if err != nil {
 				return err
 			}
@@ -594,7 +544,11 @@ func (a *App) bioCmd() *cobra.Command {
 					return err
 				}
 				defer tok.Clear()
-				return c.RemoveEnrollment(cmd.Context(), tok, tid)
+				if err := c.RemoveEnrollment(cmd.Context(), tok, tid); err != nil {
+					return err
+				}
+				_, err = fmt.Fprintf(cmd.OutOrStdout(), "deleted fingerprint %s\n", args[0])
+				return err
 			})
 		},
 	}
@@ -614,15 +568,13 @@ func (a *App) blobsCmd() *cobra.Command {
 		Short: "read and SHA-256 verify the authenticator's large-blob array",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			var blob []byte
-			if err := a.withClient(cmd.Context(), func(_ ctap.DeviceDescriptor, c *ctap.Client) error {
-				var err error
-				blob, err = c.GetLargeBlobs(cmd.Context())
-				return err
-			}); err != nil {
-				return err
-			}
-			return termio.OutputBinary(a.Out, a.IsTerminal, outPath, blob)
+			return a.withClient(cmd.Context(), func(_ ctap.DeviceDescriptor, c *ctap.Client) error {
+				blob, err := c.GetLargeBlobs(cmd.Context())
+				if err != nil {
+					return err
+				}
+				return termio.OutputBinary(cmd.OutOrStdout(), a.IsTerminal, outPath, blob)
+			})
 		},
 	}
 	readCmd.Flags().StringVarP(&outPath, "out", "o", "", "write raw large-blob bytes to file")
@@ -637,11 +589,11 @@ func (a *App) blobsCmd() *cobra.Command {
 			if len(args) == 1 {
 				inPath = args[0]
 			}
-			data, err := termio.Input(a.In, cmd.CommandPath(), inPath)
+			data, err := termio.Input(cmd.InOrStdin(), cmd.CommandPath(), inPath)
 			if err != nil {
 				return err
 			}
-			pin, err := a.askPIN("FIDO2_PIN", "FIDO2 PIN: ")
+			pin, err := a.Prompter.Secret("FIDO2_PIN", "FIDO2 PIN: ")
 			if err != nil {
 				return err
 			}
@@ -669,13 +621,12 @@ func (a *App) authenticatorCmd() *cobra.Command {
 		Short: "toggle Always Require User Verification (alwaysUv)",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			pin, err := a.askPIN("FIDO2_PIN", "FIDO2 PIN: ")
+			pin, err := a.Prompter.Secret("FIDO2_PIN", "FIDO2 PIN: ")
 			if err != nil {
 				return err
 			}
 			defer clear(pin)
-			var enabled bool
-			if err := a.withClient(cmd.Context(), func(_ ctap.DeviceDescriptor, c *ctap.Client) error {
+			return a.withClient(cmd.Context(), func(_ ctap.DeviceDescriptor, c *ctap.Client) error {
 				tok, err := c.GetPINToken(cmd.Context(), pin, ctap.PermAuthenticatorConfig, "")
 				if err != nil {
 					return err
@@ -684,16 +635,11 @@ func (a *App) authenticatorCmd() *cobra.Command {
 				if err := c.ToggleAlwaysUV(cmd.Context(), tok); err != nil {
 					return err
 				}
-				info, err := c.GetInfo(cmd.Context())
-				if err == nil {
+				var enabled bool
+				if info, err := c.GetInfo(cmd.Context()); err == nil {
 					enabled = info.Options["alwaysUv"]
 				}
-				return nil
-			}); err != nil {
-				return err
-			}
-			return a.report(map[string]bool{"always_uv": enabled}, func(w io.Writer) error {
-				_, err := fmt.Fprintf(w, "alwaysUv is now %v\n", enabled)
+				_, err = fmt.Fprintf(cmd.OutOrStdout(), "alwaysUv is now %v\n", enabled)
 				return err
 			})
 		},
@@ -703,23 +649,21 @@ func (a *App) authenticatorCmd() *cobra.Command {
 		Short: "enable CTAP 2.1 Enterprise Attestation",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			pin, err := a.askPIN("FIDO2_PIN", "FIDO2 PIN: ")
+			pin, err := a.Prompter.Secret("FIDO2_PIN", "FIDO2 PIN: ")
 			if err != nil {
 				return err
 			}
 			defer clear(pin)
-			if err := a.withClient(cmd.Context(), func(_ ctap.DeviceDescriptor, c *ctap.Client) error {
+			return a.withClient(cmd.Context(), func(_ ctap.DeviceDescriptor, c *ctap.Client) error {
 				tok, err := c.GetPINToken(cmd.Context(), pin, ctap.PermAuthenticatorConfig, "")
 				if err != nil {
 					return err
 				}
 				defer tok.Clear()
-				return c.EnableEnterpriseAttestation(cmd.Context(), tok)
-			}); err != nil {
-				return err
-			}
-			return a.report(map[string]bool{"enterprise_attestation": true}, func(w io.Writer) error {
-				_, err := fmt.Fprintln(w, "enterprise attestation enabled")
+				if err := c.EnableEnterpriseAttestation(cmd.Context(), tok); err != nil {
+					return err
+				}
+				_, err = fmt.Fprintln(cmd.OutOrStdout(), "enterprise attestation enabled")
 				return err
 			})
 		},
@@ -737,16 +681,12 @@ func (a *App) u2fCmd() *cobra.Command {
 		Short: "query CTAP1/U2F protocol version string",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			var ver string
-			if err := a.withClient(cmd.Context(), func(_ ctap.DeviceDescriptor, c *ctap.Client) error {
-				var err error
-				ver, err = c.U2FVersion(cmd.Context())
-				return err
-			}); err != nil {
-				return err
-			}
-			return a.report(map[string]string{"version": ver}, func(w io.Writer) error {
-				_, err := fmt.Fprintln(w, ver)
+			return a.withClient(cmd.Context(), func(_ ctap.DeviceDescriptor, c *ctap.Client) error {
+				ver, err := c.U2FVersion(cmd.Context())
+				if err != nil {
+					return err
+				}
+				_, err = fmt.Fprintln(cmd.OutOrStdout(), ver)
 				return err
 			})
 		},
@@ -764,24 +704,15 @@ func (a *App) u2fCmd() *cobra.Command {
 			var chal [32]byte
 			_, _ = rand.Read(chal[:])
 			appHash := sha256.Sum256([]byte(appID))
-			var resp *ctap.U2FRegisterResponse
-			if err := a.withClient(cmd.Context(), func(_ ctap.DeviceDescriptor, c *ctap.Client) error {
-				var err error
-				resp, err = c.U2FRegister(cmd.Context(), chal, appHash)
-				return err
-			}); err != nil {
-				return err
-			}
-			out := map[string]string{
-				"app_id":     appID,
-				"key_handle": hex.EncodeToString(resp.KeyHandle),
-				"public_key": hex.EncodeToString(resp.PublicKey),
-			}
-			return a.report(out, func(w io.Writer) error {
-				s := sheet.New(w)
+			return a.withClient(cmd.Context(), func(_ ctap.DeviceDescriptor, c *ctap.Client) error {
+				resp, err := c.U2FRegister(cmd.Context(), chal, appHash)
+				if err != nil {
+					return err
+				}
+				s := sheet.New(cmd.OutOrStdout())
 				s.Row("App ID", appID)
-				s.Row("Key handle", out["key_handle"])
-				s.Row("Public key", out["public_key"])
+				s.Row("Key handle", hex.EncodeToString(resp.KeyHandle))
+				s.Row("Public key", hex.EncodeToString(resp.PublicKey))
 				return s.Flush()
 			})
 		},
@@ -805,22 +736,12 @@ func (a *App) u2fCmd() *cobra.Command {
 			var chal [32]byte
 			_, _ = rand.Read(chal[:])
 			appHash := sha256.Sum256([]byte(authAppID))
-			var resp *ctap.U2FAuthResponse
-			if err := a.withClient(cmd.Context(), func(_ ctap.DeviceDescriptor, c *ctap.Client) error {
-				var err error
-				resp, err = c.U2FAuthenticate(cmd.Context(), ctap.U2FControlEnforceUP, chal, appHash, kh)
-				return err
-			}); err != nil {
-				return err
-			}
-			out := map[string]any{
-				"app_id":        authAppID,
-				"user_presence": resp.UserPresence,
-				"counter":       resp.Counter,
-				"signature":     hex.EncodeToString(resp.Signature),
-			}
-			return a.report(out, func(w io.Writer) error {
-				s := sheet.New(w)
+			return a.withClient(cmd.Context(), func(_ ctap.DeviceDescriptor, c *ctap.Client) error {
+				resp, err := c.U2FAuthenticate(cmd.Context(), ctap.U2FControlEnforceUP, chal, appHash, kh)
+				if err != nil {
+					return err
+				}
+				s := sheet.New(cmd.OutOrStdout())
 				s.Row("App ID", authAppID)
 				s.Row("Counter", strconv.FormatUint(uint64(resp.Counter), 10))
 				s.Row("Signature", hex.EncodeToString(resp.Signature))
@@ -853,21 +774,17 @@ func (a *App) registerCmd() *cobra.Command {
 			_, _ = rand.Read(cdh[:])
 			uid := make([]byte, 16)
 			_, _ = rand.Read(uid)
-			var resp *ctap.MakeCredentialResponse
-			if err := a.withClient(cmd.Context(), func(_ ctap.DeviceDescriptor, c *ctap.Client) error {
-				var err error
-				resp, err = c.MakeCredential(cmd.Context(), ctap.MakeCredentialRequest{
+			return a.withClient(cmd.Context(), func(_ ctap.DeviceDescriptor, c *ctap.Client) error {
+				resp, err := c.MakeCredential(cmd.Context(), ctap.MakeCredentialRequest{
 					ClientDataHash: cdh[:],
 					RP:             ctap.RelyingParty{ID: rpID, Name: rpID},
 					User:           ctap.UserEntity{ID: uid, Name: userName, DisplayName: displayName},
 					Options:        map[string]bool{"rk": resident},
 				})
-				return err
-			}); err != nil {
-				return err
-			}
-			return a.report(resp, func(w io.Writer) error {
-				s := sheet.New(w)
+				if err != nil {
+					return err
+				}
+				s := sheet.New(cmd.OutOrStdout())
 				s.Row("RP", rpID)
 				s.Row("User", userName)
 				s.Row("Format", resp.Format)
@@ -895,19 +812,15 @@ func (a *App) assertCmd() *cobra.Command {
 			}
 			var cdh [32]byte
 			_, _ = rand.Read(cdh[:])
-			var asserts []ctap.Assertion
-			if err := a.withClient(cmd.Context(), func(_ ctap.DeviceDescriptor, c *ctap.Client) error {
-				var err error
-				asserts, err = c.GetAssertion(cmd.Context(), ctap.GetAssertionRequest{
+			return a.withClient(cmd.Context(), func(_ ctap.DeviceDescriptor, c *ctap.Client) error {
+				asserts, err := c.GetAssertion(cmd.Context(), ctap.GetAssertionRequest{
 					RPID:           rpID,
 					ClientDataHash: cdh[:],
 				})
-				return err
-			}); err != nil {
-				return err
-			}
-			return a.report(asserts, func(w io.Writer) error {
-				s := sheet.New(w)
+				if err != nil {
+					return err
+				}
+				s := sheet.New(cmd.OutOrStdout())
 				s.Header("#", "user", "signature bytes")
 				for i, as := range asserts {
 					u := "-"
@@ -931,16 +844,14 @@ func (a *App) resetCmd() *cobra.Command {
 		Short: "factory-reset the FIDO2 authenticator, erasing all credentials and PIN",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if err := a.confirm(force, "Factory-reset FIDO2 authenticator and erase ALL credentials and PIN?"); err != nil {
+			if err := a.Prompter.Confirm(force, "Factory-reset FIDO2 authenticator and erase ALL credentials and PIN?"); err != nil {
 				return err
 			}
-			if err := a.withClient(cmd.Context(), func(_ ctap.DeviceDescriptor, c *ctap.Client) error {
-				return c.Reset(cmd.Context())
-			}); err != nil {
-				return err
-			}
-			return a.report(map[string]bool{"reset": true}, func(w io.Writer) error {
-				_, err := fmt.Fprintln(w, "FIDO2 authenticator reset")
+			return a.withClient(cmd.Context(), func(_ ctap.DeviceDescriptor, c *ctap.Client) error {
+				if err := c.Reset(cmd.Context()); err != nil {
+					return err
+				}
+				_, err := fmt.Fprintln(cmd.OutOrStdout(), "FIDO2 authenticator reset")
 				return err
 			})
 		},

@@ -1,10 +1,8 @@
 package cli
 
 import (
-	"io"
 	"os"
 	"slices"
-	"strconv"
 
 	clikitcfg "github.com/smartcard-go/clikit/config"
 	"github.com/smartcard-go/clikit/sheet"
@@ -23,15 +21,6 @@ var fido2ForbiddenSecretKeys = slices.Concat(
 		"passphrase",
 	},
 )
-
-// ResolvedConfigJSON is printed by `fido2 config show`.
-type ResolvedConfigJSON struct {
-	ConfigFile string `json:"config_file,omitempty"`
-	Device     string `json:"device,omitempty"`
-	Transport  string `json:"transport"`
-	JSON       bool   `json:"json"`
-	Verbose    bool   `json:"verbose"`
-}
 
 func (a *App) loadConfig(cmd *cobra.Command) error {
 	cfgFile := a.ConfigFile
@@ -55,7 +44,6 @@ func (a *App) loadConfig(cmd *cobra.Command) error {
 	if !cmd.Flags().Changed("transport") {
 		a.Transport = v.GetString("transport")
 	}
-	a.JSON = v.GetBool("json")
 	a.Verbose = v.GetBool("verbose")
 	return nil
 }
@@ -69,28 +57,18 @@ func (a *App) configCmd() *cobra.Command {
 		Use:   "show",
 		Short: "show active config file and resolved non-secret settings",
 		Args:  cobra.NoArgs,
-		RunE: func(*cobra.Command, []string) error {
-			out := ResolvedConfigJSON{
-				ConfigFile: a.ConfigUsed,
-				Device:     a.Device,
-				Transport:  a.Transport,
-				JSON:       a.JSON,
-				Verbose:    a.Verbose,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			s := sheet.New(cmd.OutOrStdout())
+			cfg := a.ConfigUsed
+			if cfg == "" {
+				cfg = "(none)"
 			}
-			return a.report(&out, func(w io.Writer) error {
-				s := sheet.New(w)
-				cfg := out.ConfigFile
-				if cfg == "" {
-					cfg = "(none)"
-				}
-				s.Row("Config file", cfg)
-				if out.Device != "" {
-					s.Row("Device", out.Device)
-				}
-				s.Row("Transport", out.Transport)
-				s.Row("JSON", strconv.FormatBool(out.JSON))
-				return s.Flush()
-			})
+			s.Row("Config file", cfg)
+			if a.Device != "" {
+				s.Row("Device", a.Device)
+			}
+			s.Row("Transport", a.Transport)
+			return s.Flush()
 		},
 	})
 	return cmd

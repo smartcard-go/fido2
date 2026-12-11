@@ -3,7 +3,7 @@ module github.com/smartcard-go/fido2
 go 1.27
 
 require (
-	github.com/smartcard-go/clikit v0.0.0-20261210141921-bbad6896b755
+	github.com/smartcard-go/clikit v0.0.0-20261211094228-284ea82229ea
 	github.com/smartcard-go/ctap v0.0.0-20261210184914-995f8417bacb
 	github.com/smartcard-go/hid v0.0.0-20261210184410-079fcdfd206d
 	github.com/smartcard-go/pcsc v0.0.3-0.20261210092439-16830a802d00
