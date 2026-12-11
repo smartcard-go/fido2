@@ -18,11 +18,11 @@ Built strictly on official FIDO Alliance, W3C WebAuthn, and IETF standards via
 - **Both USB HID and NFC/CCID**: unified `fido2 list`, `-d`/`--device`, `-t`/`--transport auto|hid|nfc`, and `--trace` (with ClientPIN redaction)
 - **Full spec management suite** (also exported via `fidocmd.Commands` for embedding in other CLIs):
   - `fido2 list`, `fido2 info [--ppuat]`, `fido2 wink [--selection]`
-  - `fido2 access retries|uv-retries|verify-pin|set-pin|change-pin|set-min-length [--complexity]|toggle-always-uv|enable-enterprise-attestation|enable-long-touch-reset|ppuat` (aliases: `pin`, `authenticator`)
-  - `fido2 credentials info|list [--rp] [--ppuat]|show <PREFIX> [--pem] [--ppuat]|update-user <PREFIX>|delete <PREFIX>`
+  - `fido2 access retries|uv-retries|verify-pin|set-pin|change-pin|set-min-length [--rp-id] [--complexity]|toggle-always-uv|enable-enterprise-attestation|enable-long-touch-reset|ppuat [--uv-builtin]` (aliases: `pin`, `authenticator`)
+  - `fido2 credentials info|list [--rp] [--ppuat]|show <PREFIX> [--pem|--ssh] [--ppuat]|update-user <PREFIX>|delete <PREFIX>` (plus live PPUAT shell completions)
   - `fido2 fingerprints info|list|add|rename|delete` (aliases: `bio`, `biometrics`)
-  - `fido2 blobs read|write`
+  - `fido2 blobs read|write|get|set|delete` (raw array + AES-256-GCM/DEFLATE per-credential blobs)
   - `fido2 u2f version|register|authenticate [--check-only]`
-  - `fido2 register [--algorithm] [--attestation-format] [--hmac-secret] [--salt/--salt2] [--third-party-payment] [--pin-complexity]`
-  - `fido2 assert [--allow] [--salt/--salt2]`, `fido2 reset`
+  - `fido2 register [--algorithm] [--attestation-format] [--cred-protect] [--large-blob-key] [--cred-blob] [--min-pin-length] [--verify] [--attestation-cert] [--hmac-secret] [--salt/--salt2] [--third-party-payment] [--pin-complexity] [--uv-builtin]`
+  - `fido2 assert [--allow] [--get-cred-blob] [--verify key.pem] [--salt/--salt2] [--uv-builtin]`, `fido2 reset`
   - `fido2 config show` (non-global Viper config rejecting secrets)

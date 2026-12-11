@@ -1,9 +1,15 @@
 package fidocmd
 
 import (
+	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/sha256"
 	"crypto/x509"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/pem"
 	"errors"
@@ -21,7 +27,7 @@ import (
 	"github.com/spf13/cobra"
 )
 
-func credMgmtToken(ctx context.Context, h Hooks, c *ctap.Client, ppuatHex string, readOnly bool) (*ctap.PINToken, error) {
+func credMgmtToken(ctx context.Context, h Hooks, c *ctap.Client, ppuatHex string, useUV, readOnly bool) (*ctap.PINToken, error) {
 	if readOnly {
 		tok, ok, err := parsePPUATFlag(h.PPUATEnvVar, ppuatHex)
 		if err != nil {
@@ -31,12 +37,7 @@ func credMgmtToken(ctx context.Context, h Hooks, c *ctap.Client, ppuatHex string
 			return tok, nil
 		}
 	}
-	pin, err := h.Secret(h.PinEnvVar, "FIDO2 PIN: ")
-	if err != nil {
-		return nil, err
-	}
-	defer clear(pin)
-	return c.GetPINToken(ctx, pin, ctap.PermCredentialManagement, "")
+	return acquireAuthToken(ctx, h, c, ctap.PermCredentialManagement, "", useUV)
 }
 
 func parsePPUATFlag(envVar, flagVal string) (*ctap.PINToken, bool, error) {
@@ -63,14 +64,17 @@ func credentialsCmd(h Hooks) *cobra.Command {
 		Short:   "inspect, list, show, update, and delete CTAP 2.1/2.3 discoverable credentials (passkeys)",
 	}
 
-	var infoPPUAT string
+	var (
+		infoPPUAT string
+		infoUV    bool
+	)
 	infoCmd := &cobra.Command{
 		Use:   "info",
 		Short: "show discoverable credential storage counts",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return h.WithClient(cmd.Context(), func(c *ctap.Client) error {
-				tok, err := credMgmtToken(cmd.Context(), h, c, infoPPUAT, true)
+				tok, err := credMgmtToken(cmd.Context(), h, c, infoPPUAT, infoUV, true)
 				if err != nil {
 					return err
 				}
@@ -87,11 +91,13 @@ func credentialsCmd(h Hooks) *cobra.Command {
 		},
 	}
 	infoCmd.Flags().StringVar(&infoPPUAT, "ppuat", "", fmt.Sprintf("hex-encoded CTAP 2.3 Persistent PIN/UV Auth Token (or %s)", h.PPUATEnvVar))
+	infoCmd.Flags().BoolVar(&infoUV, "uv-builtin", false, "use built-in user verification (fingerprint/biometric) instead of prompting for PIN")
 	cmd.AddCommand(infoCmd)
 
 	var (
 		rpFilter  string
 		listPPUAT string
+		listUV    bool
 	)
 	listCmd := &cobra.Command{
 		Use:     "list",
@@ -100,7 +106,7 @@ func credentialsCmd(h Hooks) *cobra.Command {
 		Args:    cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return h.WithClient(cmd.Context(), func(c *ctap.Client) error {
-				tok, err := credMgmtToken(cmd.Context(), h, c, listPPUAT, true)
+				tok, err := credMgmtToken(cmd.Context(), h, c, listPPUAT, listUV, true)
 				if err != nil {
 					return err
 				}
@@ -155,28 +161,50 @@ func credentialsCmd(h Hooks) *cobra.Command {
 	}
 	listCmd.Flags().StringVar(&rpFilter, "rp", "", "filter credentials by Relying Party ID")
 	listCmd.Flags().StringVar(&listPPUAT, "ppuat", "", fmt.Sprintf("hex-encoded CTAP 2.3 Persistent PIN/UV Auth Token (or %s)", h.PPUATEnvVar))
+	listCmd.Flags().BoolVar(&listUV, "uv-builtin", false, "use built-in user verification (fingerprint/biometric) instead of prompting for PIN")
+	cobrax.RegisterFlagCompletions(listCmd, map[string]cobra.CompletionFunc{
+		"rp": completeCredRPs(h),
+	})
 	cmd.AddCommand(listCmd)
 
 	var (
 		pemOnly   bool
+		sshOnly   bool
 		showPPUAT string
+		showUV    bool
 	)
 	showCmd := &cobra.Command{
-		Use:   "show <CREDENTIAL-ID-PREFIX>",
-		Short: "show full details and public key for a discoverable credential",
-		Args:  cobra.ExactArgs(1),
+		Use:               "show <CREDENTIAL-ID-PREFIX>",
+		Short:             "show full details and public key for a discoverable credential",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: completeCredPrefixes(h),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if pemOnly && sshOnly {
+				return clierr.Usage("cannot combine --pem and --ssh")
+			}
 			if strings.TrimSpace(args[0]) == "" {
 				return clierr.Usage("credential ID or prefix is required")
 			}
 			return h.WithClient(cmd.Context(), func(c *ctap.Client) error {
-				tok, err := credMgmtToken(cmd.Context(), h, c, showPPUAT, true)
+				tok, err := credMgmtToken(cmd.Context(), h, c, showPPUAT, showUV, true)
 				if err != nil {
 					return err
 				}
 				defer tok.Clear()
 				cr, err := findCredentialByPrefix(cmd.Context(), c, tok, args[0])
 				if err != nil {
+					return err
+				}
+
+				if sshOnly {
+					if cr.PublicKey == nil {
+						return fmt.Errorf("credential %s has no exportable public key", hex.EncodeToString(cr.CredentialID.ID))
+					}
+					line, err := encodeOpenSSHPublicKey(cr.PublicKey, cr.RP.ID, cr.User.Name)
+					if err != nil {
+						return err
+					}
+					_, err = fmt.Fprintln(cmd.OutOrStdout(), line)
 					return err
 				}
 
@@ -241,18 +269,22 @@ func credentialsCmd(h Hooks) *cobra.Command {
 		},
 	}
 	showCmd.Flags().BoolVar(&pemOnly, "pem", false, "output only the PKIX PEM public key")
+	showCmd.Flags().BoolVar(&sshOnly, "ssh", false, "output OpenSSH sk-* public key line (Ed25519 or ECDSA P-256)")
 	showCmd.Flags().StringVar(&showPPUAT, "ppuat", "", fmt.Sprintf("hex-encoded CTAP 2.3 Persistent PIN/UV Auth Token (or %s)", h.PPUATEnvVar))
+	showCmd.Flags().BoolVar(&showUV, "uv-builtin", false, "use built-in user verification (fingerprint/biometric) instead of prompting for PIN")
 	cmd.AddCommand(showCmd)
 
 	var (
 		userName    string
 		displayName string
 		userIDHex   string
+		updUV       bool
 	)
 	updCmd := &cobra.Command{
-		Use:   "update-user <CREDENTIAL-ID-PREFIX>",
-		Short: "update user name / display name on a discoverable credential (CTAP 2.1)",
-		Args:  cobra.ExactArgs(1),
+		Use:               "update-user <CREDENTIAL-ID-PREFIX>",
+		Short:             "update user name / display name on a discoverable credential (CTAP 2.1)",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: completeCredPrefixes(h),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if strings.TrimSpace(args[0]) == "" {
 				return clierr.Usage("credential ID or prefix is required")
@@ -269,7 +301,7 @@ func credentialsCmd(h Hooks) *cobra.Command {
 				}
 			}
 			return h.WithClient(cmd.Context(), func(c *ctap.Client) error {
-				tok, err := credMgmtToken(cmd.Context(), h, c, "", false)
+				tok, err := credMgmtToken(cmd.Context(), h, c, "", updUV, false)
 				if err != nil {
 					return err
 				}
@@ -304,20 +336,25 @@ func credentialsCmd(h Hooks) *cobra.Command {
 	updCmd.Flags().StringVar(&userName, "name", "", "new user.name")
 	updCmd.Flags().StringVar(&displayName, "display-name", "", "new user.displayName")
 	updCmd.Flags().StringVar(&userIDHex, "user-id", "", "hex-encoded user.id (default: preserve existing)")
+	updCmd.Flags().BoolVar(&updUV, "uv-builtin", false, "use built-in user verification (fingerprint/biometric) instead of prompting for PIN")
 	cmd.AddCommand(updCmd)
 
-	var force bool
+	var (
+		force bool
+		delUV bool
+	)
 	delCmd := &cobra.Command{
-		Use:     "delete <CREDENTIAL-ID-PREFIX>",
-		Aliases: []string{"rm"},
-		Short:   "delete a discoverable credential by hex credential ID or unique prefix",
-		Args:    cobra.ExactArgs(1),
+		Use:               "delete <CREDENTIAL-ID-PREFIX>",
+		Aliases:           []string{"rm"},
+		Short:             "delete a discoverable credential by hex credential ID or unique prefix",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: completeCredPrefixes(h),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if strings.TrimSpace(args[0]) == "" {
 				return clierr.Usage("credential ID or prefix is required")
 			}
 			return h.WithClient(cmd.Context(), func(c *ctap.Client) error {
-				tok, err := credMgmtToken(cmd.Context(), h, c, "", false)
+				tok, err := credMgmtToken(cmd.Context(), h, c, "", delUV, false)
 				if err != nil {
 					return err
 				}
@@ -339,8 +376,108 @@ func credentialsCmd(h Hooks) *cobra.Command {
 		},
 	}
 	delCmd.Flags().BoolVarP(&force, "force", "f", false, "skip confirmation prompt")
+	delCmd.Flags().BoolVar(&delUV, "uv-builtin", false, "use built-in user verification (fingerprint/biometric) instead of prompting for PIN")
 	cmd.AddCommand(delCmd)
 	return cmd
+}
+
+func completeCredsQuiet(h Hooks) []ctap.DiscoverableCredential {
+	if h.PPUATEnvVar == "" {
+		return nil
+	}
+	tok, ok, err := parsePPUATFlag(h.PPUATEnvVar, "")
+	if err != nil || !ok {
+		return nil
+	}
+	defer tok.Clear()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	var creds []ctap.DiscoverableCredential
+	_ = h.WithClient(ctx, func(c *ctap.Client) error {
+		var err error
+		creds, err = c.ListCredentials(ctx, tok)
+		return err
+	})
+	return creds
+}
+
+func completeCredPrefixes(h Hooks) func(*cobra.Command, []string, string) ([]string, cobra.ShellCompDirective) {
+	return cobrax.CompleteArgs(func() ([]string, cobra.ShellCompDirective) {
+		creds := completeCredsQuiet(h)
+		if len(creds) == 0 {
+			return nil, cobra.ShellCompDirectiveNoFileComp
+		}
+		out := make([]string, 0, len(creds))
+		for _, cr := range creds {
+			idHex := hex.EncodeToString(cr.CredentialID.ID)
+			if len(idHex) > 16 {
+				idHex = idHex[:16]
+			}
+			out = append(out, fmt.Sprintf("%s\t%s / %s", idHex, cr.RP.ID, cr.User.Name))
+		}
+		return out, cobra.ShellCompDirectiveNoFileComp
+	})
+}
+
+func completeCredRPs(h Hooks) cobrax.CompletionFunc {
+	return cobrax.CompleteDynamicList(0, func(context.Context) ([]string, error) {
+		creds := completeCredsQuiet(h)
+		seen := make(map[string]bool, len(creds))
+		var out []string
+		for _, cr := range creds {
+			if cr.RP.ID != "" && !seen[cr.RP.ID] {
+				seen[cr.RP.ID] = true
+				out = append(out, cr.RP.ID)
+			}
+		}
+		return out, nil
+	})
+}
+
+func encodeOpenSSHPublicKey(cose *ctap.COSEKey, rpID, userName string) (string, error) {
+	pub, err := cose.CryptoPublicKey()
+	if err != nil {
+		return "", err
+	}
+	app := rpID
+	if app == "" {
+		app = "ssh:"
+	}
+	var keyType string
+	var blob bytes.Buffer
+	appendSSHStr := func(b []byte) {
+		var l [4]byte
+		binary.BigEndian.PutUint32(l[:], uint32(len(b)))
+		blob.Write(l[:])
+		blob.Write(b)
+	}
+	switch pk := pub.(type) {
+	case ed25519.PublicKey:
+		keyType = "sk-ssh-ed25519@openssh.com"
+		appendSSHStr([]byte(keyType))
+		appendSSHStr(pk)
+		appendSSHStr([]byte(app))
+	case *ecdsa.PublicKey:
+		if pk.Curve != elliptic.P256() {
+			return "", clierr.Usage("OpenSSH FIDO keys only support Ed25519 and ECDSA P-256 (got %s)", cose.KeyTypeName())
+		}
+		ecdhPub, err := pk.ECDH()
+		if err != nil {
+			return "", err
+		}
+		keyType = "sk-ecdsa-sha2-nistp256@openssh.com"
+		appendSSHStr([]byte(keyType))
+		appendSSHStr([]byte("nistp256"))
+		appendSSHStr(ecdhPub.Bytes())
+		appendSSHStr([]byte(app))
+	default:
+		return "", clierr.Usage("OpenSSH FIDO keys only support Ed25519 and ECDSA P-256 (got %s)", cose.KeyTypeName())
+	}
+	comment := app
+	if userName != "" {
+		comment = app + "/" + userName
+	}
+	return keyType + " " + base64.StdEncoding.EncodeToString(blob.Bytes()) + " " + comment, nil
 }
 
 func findCredentialByPrefix(ctx context.Context, c *ctap.Client, tok *ctap.PINToken, query string) (ctap.DiscoverableCredential, error) {
@@ -557,12 +694,12 @@ func blobsCmd(h Hooks) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:     "blobs",
 		Aliases: []string{"largeblobs", "large-blobs"},
-		Short:   "read and write CTAP 2.1 Large Blobs storage",
+		Short:   "read, write, and encrypt/decrypt per-credential CTAP 2.1 Large Blobs storage",
 	}
 	var outPath string
 	readCmd := &cobra.Command{
 		Use:   "read",
-		Short: "read and SHA-256 verify the authenticator's large-blob array",
+		Short: "read and SHA-256 verify the authenticator's raw large-blob array",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return h.WithClient(cmd.Context(), func(c *ctap.Client) error {
@@ -580,9 +717,10 @@ func blobsCmd(h Hooks) *cobra.Command {
 	})
 	cmd.AddCommand(readCmd)
 
+	var writeUV bool
 	writeCmd := &cobra.Command{
 		Use:               "write [FILE]",
-		Short:             "write a serialized large-blob array from FILE or stdin",
+		Short:             "write a raw serialized large-blob array from FILE or stdin",
 		Args:              cobra.MaximumNArgs(1),
 		ValidArgsFunction: cobrax.CompleteArgs(cobrax.CompleteFiles),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -594,13 +732,8 @@ func blobsCmd(h Hooks) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			pin, err := h.Secret(h.PinEnvVar, "FIDO2 PIN: ")
-			if err != nil {
-				return err
-			}
-			defer clear(pin)
 			return h.WithClient(cmd.Context(), func(c *ctap.Client) error {
-				tok, err := c.GetPINToken(cmd.Context(), pin, ctap.PermLargeBlobWrite, "")
+				tok, err := acquireAuthToken(cmd.Context(), h, c, ctap.PermLargeBlobWrite, "", writeUV)
 				if err != nil {
 					return err
 				}
@@ -613,8 +746,207 @@ func blobsCmd(h Hooks) *cobra.Command {
 			})
 		},
 	}
+	writeCmd.Flags().BoolVar(&writeUV, "uv-builtin", false, "use built-in user verification (fingerprint/biometric) instead of prompting for PIN")
 	cmd.AddCommand(writeCmd)
+
+	var (
+		getKeyHex    string
+		getCred      string
+		getPPUAT     string
+		getOutPath   string
+		getUVBuiltin bool
+	)
+	getCmd := &cobra.Command{
+		Use:   "get",
+		Short: "decrypt and read a credential's encrypted CTAP 2.1 large-blob entry",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			explicitKey, err := parseOptionalLargeBlobKey(getKeyHex, getCred)
+			if err != nil {
+				return err
+			}
+			defer clear(explicitKey)
+			return h.WithClient(cmd.Context(), func(c *ctap.Client) error {
+				key := explicitKey
+				if len(key) == 0 {
+					tok, err := credMgmtToken(cmd.Context(), h, c, getPPUAT, getUVBuiltin, true)
+					if err != nil {
+						return err
+					}
+					defer tok.Clear()
+					cr, err := findCredentialByPrefix(cmd.Context(), c, tok, getCred)
+					if err != nil {
+						return err
+					}
+					if len(cr.LargeBlobKey) != 32 {
+						return clierr.Usage("credential %s has no largeBlobKey", hex.EncodeToString(cr.CredentialID.ID))
+					}
+					key = bytes.Clone(cr.LargeBlobKey)
+					defer clear(key)
+				}
+				plain, err := c.GetLargeBlobForKey(cmd.Context(), key)
+				if err != nil {
+					return err
+				}
+				return termio.OutputBinary(cmd.OutOrStdout(), h.IsTerminal, getOutPath, plain)
+			})
+		},
+	}
+	getCmd.Flags().StringVar(&getKeyHex, "key", "", "hex-encoded 32-byte largeBlobKey")
+	getCmd.Flags().StringVar(&getCred, "cred", "", "discoverable credential ID prefix (resolves largeBlobKey automatically)")
+	getCmd.Flags().StringVar(&getPPUAT, "ppuat", "", fmt.Sprintf("hex-encoded CTAP 2.3 Persistent PIN/UV Auth Token (or %s)", h.PPUATEnvVar))
+	getCmd.Flags().StringVarP(&getOutPath, "out", "o", "", "write decrypted bytes to file")
+	getCmd.Flags().BoolVar(&getUVBuiltin, "uv-builtin", false, "use built-in user verification (fingerprint/biometric) instead of prompting for PIN")
+	cobrax.RegisterFlagCompletions(getCmd, map[string]cobra.CompletionFunc{
+		"cred": func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+			return completeCredPrefixes(h)(cmd, args, toComplete)
+		},
+		"out": cobrax.CompleteFileExts(),
+	})
+	cmd.AddCommand(getCmd)
+
+	var (
+		setKeyHex    string
+		setCred      string
+		setUVBuiltin bool
+	)
+	setCmd := &cobra.Command{
+		Use:               "set [FILE]",
+		Short:             "compress, encrypt, and store a per-credential CTAP 2.1 large-blob entry",
+		Args:              cobra.MaximumNArgs(1),
+		ValidArgsFunction: cobrax.CompleteArgs(cobrax.CompleteFiles),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			explicitKey, err := parseOptionalLargeBlobKey(setKeyHex, setCred)
+			if err != nil {
+				return err
+			}
+			defer clear(explicitKey)
+			inPath := "-"
+			if len(args) == 1 {
+				inPath = args[0]
+			}
+			data, err := termio.Input(cmd.InOrStdin(), cmd.CommandPath(), inPath)
+			if err != nil {
+				return err
+			}
+			return h.WithClient(cmd.Context(), func(c *ctap.Client) error {
+				perm := ctap.PermLargeBlobWrite
+				if setCred != "" {
+					perm |= ctap.PermCredentialManagement
+				}
+				tok, err := acquireAuthToken(cmd.Context(), h, c, perm, "", setUVBuiltin)
+				if err != nil {
+					return err
+				}
+				defer tok.Clear()
+				key := explicitKey
+				if len(key) == 0 {
+					cr, err := findCredentialByPrefix(cmd.Context(), c, tok, setCred)
+					if err != nil {
+						return err
+					}
+					if len(cr.LargeBlobKey) != 32 {
+						return clierr.Usage("credential %s has no largeBlobKey", hex.EncodeToString(cr.CredentialID.ID))
+					}
+					key = bytes.Clone(cr.LargeBlobKey)
+					defer clear(key)
+				}
+				if err := c.SetLargeBlobForKey(cmd.Context(), tok, key, data); err != nil {
+					return err
+				}
+				_, err = fmt.Fprintf(cmd.OutOrStdout(), "stored %d bytes in encrypted large-blob entry\n", len(data))
+				return err
+			})
+		},
+	}
+	setCmd.Flags().StringVar(&setKeyHex, "key", "", "hex-encoded 32-byte largeBlobKey")
+	setCmd.Flags().StringVar(&setCred, "cred", "", "discoverable credential ID prefix (resolves largeBlobKey automatically)")
+	setCmd.Flags().BoolVar(&setUVBuiltin, "uv-builtin", false, "use built-in user verification (fingerprint/biometric) instead of prompting for PIN")
+	cobrax.RegisterFlagCompletions(setCmd, map[string]cobra.CompletionFunc{
+		"cred": func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+			return completeCredPrefixes(h)(cmd, args, toComplete)
+		},
+	})
+	cmd.AddCommand(setCmd)
+
+	var (
+		delKeyHex    string
+		delCred      string
+		delForce     bool
+		delUVBuiltin bool
+	)
+	delCmd := &cobra.Command{
+		Use:     "delete",
+		Aliases: []string{"rm"},
+		Short:   "remove a per-credential encrypted large-blob entry",
+		Args:    cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			explicitKey, err := parseOptionalLargeBlobKey(delKeyHex, delCred)
+			if err != nil {
+				return err
+			}
+			defer clear(explicitKey)
+			if err := h.Confirm(delForce, "Delete encrypted FIDO2 large-blob entry?"); err != nil {
+				return err
+			}
+			return h.WithClient(cmd.Context(), func(c *ctap.Client) error {
+				perm := ctap.PermLargeBlobWrite
+				if delCred != "" {
+					perm |= ctap.PermCredentialManagement
+				}
+				tok, err := acquireAuthToken(cmd.Context(), h, c, perm, "", delUVBuiltin)
+				if err != nil {
+					return err
+				}
+				defer tok.Clear()
+				key := explicitKey
+				if len(key) == 0 {
+					cr, err := findCredentialByPrefix(cmd.Context(), c, tok, delCred)
+					if err != nil {
+						return err
+					}
+					if len(cr.LargeBlobKey) != 32 {
+						return clierr.Usage("credential %s has no largeBlobKey", hex.EncodeToString(cr.CredentialID.ID))
+					}
+					key = bytes.Clone(cr.LargeBlobKey)
+					defer clear(key)
+				}
+				if err := c.DeleteLargeBlobForKey(cmd.Context(), tok, key); err != nil {
+					return err
+				}
+				_, err = fmt.Fprintln(cmd.OutOrStdout(), "deleted encrypted large-blob entry")
+				return err
+			})
+		},
+	}
+	delCmd.Flags().StringVar(&delKeyHex, "key", "", "hex-encoded 32-byte largeBlobKey")
+	delCmd.Flags().StringVar(&delCred, "cred", "", "discoverable credential ID prefix (resolves largeBlobKey automatically)")
+	delCmd.Flags().BoolVarP(&delForce, "force", "f", false, "skip confirmation prompt")
+	delCmd.Flags().BoolVar(&delUVBuiltin, "uv-builtin", false, "use built-in user verification (fingerprint/biometric) instead of prompting for PIN")
+	cobrax.RegisterFlagCompletions(delCmd, map[string]cobra.CompletionFunc{
+		"cred": func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+			return completeCredPrefixes(h)(cmd, args, toComplete)
+		},
+	})
+	cmd.AddCommand(delCmd)
 	return cmd
+}
+
+func parseOptionalLargeBlobKey(keyHex, credPrefix string) ([]byte, error) {
+	hasKey := strings.TrimSpace(keyHex) != ""
+	hasCred := strings.TrimSpace(credPrefix) != ""
+	if hasKey == hasCred {
+		return nil, clierr.Usage("specify exactly one of --key or --cred")
+	}
+	if !hasKey {
+		return nil, nil
+	}
+	k, err := hex.DecodeString(strings.TrimSpace(keyHex))
+	if err != nil || len(k) != 32 {
+		clear(k)
+		return nil, clierr.Usage("--key must be 32 bytes (64 hex chars)")
+	}
+	return k, nil
 }
 
 func u2fCmd(h Hooks) *cobra.Command {

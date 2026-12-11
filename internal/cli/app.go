@@ -194,6 +194,13 @@ func (a *App) withClient(ctx context.Context, fn func(ctap.DeviceDescriptor, *ct
 			if err != nil {
 				return err
 			}
+			nfcTr.SetKeepAlive(func(st ctap.KeepAliveStatus) {
+				if st == ctap.KeepAliveUPNeeded && a.Err != nil {
+					touchOnce.Do(func() {
+						_, _ = fmt.Fprintln(a.Err, "Touch your authenticator...")
+					})
+				}
+			})
 			var tr ctap.Transport = nfcTr
 			if a.Trace && a.Err != nil {
 				tr = fidocmd.TraceTransport(tr, a.Err)

@@ -289,3 +289,113 @@ func TestFIDO2CLI_CTAP23(t *testing.T) {
 		t.Fatalf("reset = (%q, %q, %v)", resetOut, resetErr, err)
 	}
 }
+
+func TestFIDO2CLI_AdvancedFeaturesAndCompletions(t *testing.T) {
+	auth := ctaptest.New()
+	auth.SetUVEnabled(true)
+	hidSvc := hidtest.Use(t)
+	_ = pcsctest.Use(t)
+	hidSvc.AddDevice(hid.DeviceInfo{
+		Path:      "/dev/hidraw-adv",
+		VendorID:  0x1050,
+		ProductID: 0x0407,
+		UsagePage: hid.UsagePageFIDO,
+		Usage:     hid.UsageFIDO,
+		Product:   "Advanced Biometric Key",
+	}, auth.HIDHandler())
+
+	// 1. Built-in UV works without any PIN configured (e.g. biometric key).
+	ppuatOut, ppuatErr, err := runFIDO2(t, "", "access", "ppuat", "--uv-builtin")
+	if err != nil || !strings.Contains(ppuatErr, "Verify user on your authenticator") {
+		t.Fatalf("access ppuat --uv-builtin = (%q, %q, %v)", ppuatOut, ppuatErr, err)
+	}
+	ppuatHex := fieldValue(ppuatOut, "PPUAT")
+	if len(ppuatHex) != 64 {
+		t.Fatalf("unexpected ppuat: %q", ppuatOut)
+	}
+
+	// 2. Dynamic completions via FIDO2_PPUAT env var (no prompt!).
+	t.Setenv("FIDO2_PPUAT", ppuatHex)
+	if compOut, _, err := runFIDO2(t, "", "__complete", "credentials", "show", ""); err != nil || !strings.Contains(compOut, "github.com / alice") {
+		t.Fatalf("credentials show completion = (%q, %v)", compOut, err)
+	}
+	if compOut, _, err := runFIDO2(t, "", "__complete", "credentials", "list", "--rp", ""); err != nil || !strings.Contains(compOut, "github.com") {
+		t.Fatalf("credentials list --rp completion = (%q, %v)", compOut, err)
+	}
+
+	// 3. Register Ed25519 SSH key with --cred-protect 3, --large-blob-key, --cred-blob, --verify, and --attestation-cert!
+	t.Setenv("FIDO2_NEW_PIN", "654321")
+	t.Setenv("FIDO2_PIN", "654321")
+	if _, _, err := runFIDO2(t, "", "access", "set-pin"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := runFIDO2(t, "", "access", "set-min-length", "6", "--rp-id", "ssh:", "--complexity"); err != nil {
+		t.Fatalf("set-min-length --rp-id --complexity: %v", err)
+	}
+	if rpids := auth.MinPINLenRPIDs(); len(rpids) != 1 || rpids[0] != "ssh:" {
+		t.Fatalf("MinPINLenRPIDs = %v, want [ssh:]", rpids)
+	}
+
+	tmpDir := t.TempDir()
+	attCertPath := filepath.Join(tmpDir, "att.pem")
+	chalHex := strings.Repeat("11", 32)
+	regOut, _, err := runFIDO2(t, "", "register",
+		"--rp", "ssh:",
+		"--user", "ops",
+		"--algorithm", "eddsa",
+		"--cred-protect", "3",
+		"--large-blob-key",
+		"--cred-blob", "git-signing-v1",
+		"--min-pin-length",
+		"--verify",
+		"--attestation-cert", attCertPath,
+		"--challenge", chalHex,
+	)
+	if err != nil {
+		t.Fatalf("register --verify --attestation-cert: %v", err)
+	}
+	for _, want := range []string{"verified (basic)", "CredProtect", "userVerificationRequired", "CredBlob stored", "Min PIN length"} {
+		if !strings.Contains(regOut, want) {
+			t.Fatalf("register output missing %q:\n%s", want, regOut)
+		}
+	}
+	certPEM, err := os.ReadFile(attCertPath)
+	if err != nil || !strings.Contains(string(certPEM), "BEGIN CERTIFICATE") {
+		t.Fatalf("attestation cert PEM missing: (%q, %v)", certPEM, err)
+	}
+	sshCredID := fieldValue(regOut, "Credential ID")
+
+	// 4. credentials show --ssh emits valid sk-ssh-ed25519@openssh.com key, --pem emits PKIX PEM.
+	sshPub, _, err := runFIDO2(t, "", "credentials", "show", sshCredID[:8], "--ssh")
+	if err != nil || !strings.HasPrefix(sshPub, "sk-ssh-ed25519@openssh.com ") || !strings.Contains(sshPub, "ssh:/ops") {
+		t.Fatalf("credentials show --ssh = (%q, %v)", sshPub, err)
+	}
+	pubPEMPath := filepath.Join(tmpDir, "ssh_ed25519.pem")
+	pemOut, _, err := runFIDO2(t, "", "credentials", "show", sshCredID[:8], "--pem")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(pubPEMPath, []byte(pemOut), 0o600)
+
+	// 5. assert --get-cred-blob --verify <PEM> cryptographically verifies the assertion signature!
+	assertOut, _, err := runFIDO2(t, "", "assert", "--rp", "ssh:", "--allow", sshCredID, "--get-cred-blob", "--verify", pubPEMPath)
+	if err != nil || !strings.Contains(assertOut, "ok") || !strings.Contains(assertOut, "6769742d7369676e696e672d7631") {
+		t.Fatalf("assert --verify --get-cred-blob = (%q, %v)", assertOut, err)
+	}
+
+	// 6. Per-credential encrypted blobs set/get/delete via --cred <PREFIX> (auto largeBlobKey)!
+	secretFile := filepath.Join(tmpDir, "secret.txt")
+	if _, _, err := runFIDO2(t, "top-secret-encrypted-note", "blobs", "set", "-", "--cred", sshCredID[:8]); err != nil {
+		t.Fatalf("blobs set --cred: %v", err)
+	}
+	if _, _, err := runFIDO2(t, "", "blobs", "get", "--cred", sshCredID[:8], "--ppuat", ppuatHex, "-o", secretFile); err != nil {
+		t.Fatalf("blobs get --cred: %v", err)
+	}
+	gotSecret, _ := os.ReadFile(secretFile)
+	if string(gotSecret) != "top-secret-encrypted-note" {
+		t.Fatalf("blobs get = %q, want top-secret-encrypted-note", gotSecret)
+	}
+	if _, _, err := runFIDO2(t, "", "blobs", "delete", "--cred", sshCredID[:8], "--force"); err != nil {
+		t.Fatalf("blobs delete --cred: %v", err)
+	}
+}

@@ -11,12 +11,16 @@ package fidocmd
 
 import (
 	"context"
+	"crypto"
 	"crypto/rand"
+	"crypto/x509"
 	"encoding/hex"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"maps"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -120,21 +124,21 @@ func Examples(keyPrefix, bin string) map[string]string {
 	return map[string]string{
 		k("info"):                                 bin + " info\n" + bin + " info --ppuat <HEX>\n" + bin + " info -v",
 		k("wink"):                                 bin + " wink\n" + bin + " wink --selection",
-		k("register"):                             bin + " register --rp example.com --user alice --algorithm eddsa\n" + bin + " register --rp example.com --user alice --algorithm mldsa65 --attestation-format compound,packed\n" + bin + " register --rp example.com --user alice --salt <64-HEX>",
-		k("assert"):                               bin + " assert --rp example.com\n" + bin + " assert --rp example.com --salt <64-HEX>",
+		k("register"):                             bin + " register --rp example.com --user alice --algorithm eddsa --verify\n" + bin + " register --rp example.com --user alice --algorithm mldsa65 --attestation-format compound,packed\n" + bin + " register --rp example.com --user alice --cred-protect 3 --large-blob-key --salt <64-HEX>",
+		k("assert"):                               bin + " assert --rp example.com\n" + bin + " assert --rp example.com --verify key.pem --salt <64-HEX>",
 		k("access retries"):                       bin + " access retries",
 		k("access uv-retries"):                    bin + " access uv-retries",
 		k("access verify-pin"):                    bin + " access verify-pin",
 		k("access set-pin"):                       bin + " access set-pin",
 		k("access change-pin"):                    bin + " access change-pin",
-		k("access set-min-length"):                bin + " access set-min-length 6 --rp-id example.com\n" + bin + " access set-min-length 8 --complexity",
+		k("access set-min-length"):                bin + " access set-min-length 6 --rp-id example.com\n" + bin + " access set-min-length 8 --rp-id corp.example --complexity",
 		k("access toggle-always-uv"):              bin + " access toggle-always-uv",
 		k("access enable-enterprise-attestation"): bin + " access enable-enterprise-attestation",
 		k("access enable-long-touch-reset"):       bin + " access enable-long-touch-reset",
 		k("access ppuat"):                         bin + " access ppuat",
 		k("credentials info"):                     bin + " credentials info\n" + bin + " credentials info --ppuat <HEX>",
 		k("credentials list"):                     bin + " credentials list\n" + bin + " credentials list --rp github.com --ppuat <HEX>",
-		k("credentials show"):                     bin + " credentials show 9224b3f2\n" + bin + " credentials show 9224b3f2 --pem",
+		k("credentials show"):                     bin + " credentials show 9224b3f2\n" + bin + " credentials show 9224b3f2 --pem\n" + bin + " credentials show 9224b3f2 --ssh",
 		k("credentials update-user"):              bin + " credentials update-user <CRED-ID-PREFIX> --name alice --display-name \"Alice Smith\"",
 		k("credentials delete"):                   bin + " credentials delete <CRED-ID-PREFIX>",
 		k("fingerprints info"):                    bin + " fingerprints info",
@@ -144,6 +148,9 @@ func Examples(keyPrefix, bin string) map[string]string {
 		k("fingerprints delete"):                  bin + " fingerprints delete <TEMPLATE-ID-HEX>",
 		k("blobs read"):                           bin + " blobs read --out blobs.cbor",
 		k("blobs write"):                          bin + " blobs write blobs.cbor",
+		k("blobs get"):                            bin + " blobs get --cred <CRED-ID-PREFIX> -o secret.txt",
+		k("blobs set"):                            bin + " blobs set secret.txt --cred <CRED-ID-PREFIX>",
+		k("blobs delete"):                         bin + " blobs delete --cred <CRED-ID-PREFIX>",
 		k("u2f version"):                          bin + " u2f version",
 		k("u2f register"):                         bin + " u2f register --app https://example.com",
 		k("u2f authenticate"):                     bin + " u2f authenticate --app https://example.com --key-handle <KEY-HANDLE-HEX>",
@@ -405,9 +412,16 @@ func registerCmd(h Hooks) *cobra.Command {
 		algName           string
 		resident          bool
 		uv                bool
+		uvBuiltin         bool
 		excludeHex        []string
 		entAtt            uint
 		attFormats        []string
+		credProtect       uint
+		largeBlobKey      bool
+		credBlobStr       string
+		minPINLengthExt   bool
+		verifyAtt         bool
+		attCertOut        string
 		hmacSecret        bool
 		salt1Hex          string
 		salt2Hex          string
@@ -459,6 +473,25 @@ func registerCmd(h Hooks) *cobra.Command {
 			if hmacSecret || hmacIn != nil {
 				exts["hmac-secret"] = true
 			}
+			if credProtect != 0 {
+				if credProtect < 1 || credProtect > 3 {
+					return clierr.Usage("--cred-protect must be 1, 2, or 3")
+				}
+				exts["credProtect"] = credProtect
+			}
+			if largeBlobKey {
+				exts["largeBlobKey"] = true
+			}
+			if credBlobStr != "" {
+				blob, err := parseTextOrHex(credBlobStr, "--cred-blob")
+				if err != nil {
+					return err
+				}
+				exts["credBlob"] = blob
+			}
+			if minPINLengthExt {
+				exts["minPinLength"] = true
+			}
 			if thirdPartyPayment {
 				exts["thirdPartyPayment"] = true
 			}
@@ -481,19 +514,16 @@ func registerCmd(h Hooks) *cobra.Command {
 					HMACSecret:                   hmacIn,
 				}
 
-				needPIN := uv
-				if !needPIN {
-					if info, ierr := c.GetInfo(cmd.Context()); ierr == nil && info.Options["clientPin"] && (resident || info.Options["alwaysUv"]) {
-						needPIN = true
+				needAuth := uv || uvBuiltin
+				if !needAuth {
+					if info, ierr := c.GetInfo(cmd.Context()); ierr == nil &&
+						((info.Options["clientPin"] && (resident || info.Options["alwaysUv"])) ||
+							(info.Options["uv"] && info.Options["alwaysUv"])) {
+						needAuth = true
 					}
 				}
-				if needPIN {
-					pin, err := h.Secret(h.PinEnvVar, "FIDO2 PIN: ")
-					if err != nil {
-						return err
-					}
-					defer clear(pin)
-					tok, err := c.GetPINToken(cmd.Context(), pin, ctap.PermMakeCredential, rpID)
+				if needAuth {
+					tok, err := acquireAuthToken(cmd.Context(), h, c, ctap.PermMakeCredential, rpID, uvBuiltin)
 					if err != nil {
 						return err
 					}
@@ -508,6 +538,29 @@ func registerCmd(h Hooks) *cobra.Command {
 				if resp.HMACSecret != nil {
 					defer resp.HMACSecret.Clear()
 				}
+				var attRes *ctap.AttestationResult
+				if verifyAtt {
+					attRes, err = ctap.VerifyAttestation(resp, cdh)
+					if err != nil {
+						return err
+					}
+				}
+				if attCertOut != "" {
+					certs, err := ctap.ExtractAttestationCerts(resp)
+					if err != nil {
+						return err
+					}
+					if len(certs) == 0 {
+						return clierr.Usage("authenticator returned no x5c attestation certificates (format %q)", resp.Format)
+					}
+					var pemBuf []byte
+					for _, cert := range certs {
+						pemBuf = append(pemBuf, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw})...)
+					}
+					if err := os.WriteFile(attCertOut, pemBuf, 0o644); err != nil {
+						return err
+					}
+				}
 				ad, _ := ctap.ParseAuthData(resp.AuthData)
 				s := sheet.New(cmd.OutOrStdout())
 				s.Row("RP", rpID)
@@ -521,6 +574,9 @@ func registerCmd(h Hooks) *cobra.Command {
 					s.Row("Key type", ad.CredentialPublicKey.KeyTypeName())
 				}
 				s.Row("Format", resp.Format)
+				if attRes != nil {
+					s.Row("Attestation", fmt.Sprintf("verified (%s)", attRes.Type))
+				}
 				if len(resp.CompoundAttStmt) > 0 {
 					fmts := make([]string, len(resp.CompoundAttStmt))
 					for i, sub := range resp.CompoundAttStmt {
@@ -543,6 +599,15 @@ func registerCmd(h Hooks) *cobra.Command {
 					}
 				}
 				if ad != nil && ad.Extensions != nil {
+					if v := asUintVal(ad.Extensions["credProtect"]); v > 0 {
+						s.Row("CredProtect", formatCredProtect(v))
+					}
+					if v, ok := ad.Extensions["credBlob"].(bool); ok {
+						s.Row("CredBlob stored", strconv.FormatBool(v))
+					}
+					if v := asUintVal(ad.Extensions["minPinLength"]); v > 0 {
+						s.Row("Min PIN length", strconv.FormatUint(uint64(v), 10))
+					}
 					if v, ok := ad.Extensions["thirdPartyPayment"].(bool); ok {
 						s.Row("Third-party payment", strconv.FormatBool(v))
 					}
@@ -561,10 +626,17 @@ func registerCmd(h Hooks) *cobra.Command {
 	cmd.Flags().StringVar(&userIDHex, "user-id", "", "hex-encoded user ID (default: random 16 bytes)")
 	cmd.Flags().StringVar(&algName, "algorithm", "", "COSE key algorithm (es256, eddsa, rs256, es384, es512, esp256, ed25519, mldsa44, mldsa65, mldsa87, or integer COSE ID)")
 	cmd.Flags().BoolVar(&resident, "resident", true, "create a discoverable credential (passkey)")
-	cmd.Flags().BoolVar(&uv, "uv", false, "require user verification (FIDO2 PIN)")
+	cmd.Flags().BoolVar(&uv, "uv", false, "require user verification (FIDO2 PIN or built-in UV)")
+	cmd.Flags().BoolVar(&uvBuiltin, "uv-builtin", false, "use built-in user verification (fingerprint/biometric) instead of prompting for PIN")
 	cmd.Flags().StringSliceVar(&excludeHex, "exclude", nil, "hex credential ID(s) to exclude")
 	cmd.Flags().UintVar(&entAtt, "enterprise-attestation", 0, "enterprise attestation preference (1=vendor, 2=platform)")
 	cmd.Flags().StringSliceVar(&attFormats, "attestation-format", nil, "preferred CTAP 2.3 attestation format(s) in priority order (packed, fido-u2f, compound, none)")
+	cmd.Flags().UintVar(&credProtect, "cred-protect", 0, "CTAP 2.1 credProtect policy level (1=optional, 2=optional-with-id-list, 3=required)")
+	cmd.Flags().BoolVar(&largeBlobKey, "large-blob-key", false, "generate and return a per-credential CTAP 2.1 largeBlobKey")
+	cmd.Flags().StringVar(&credBlobStr, "cred-blob", "", "store CTAP 2.1 credBlob string (or hex:<HEX>) on the credential")
+	cmd.Flags().BoolVar(&minPINLengthExt, "min-pin-length", false, "request current minimum PIN length via minPinLength extension")
+	cmd.Flags().BoolVar(&verifyAtt, "verify", false, "cryptographically verify the returned WebAuthn/CTAP2 attestation statement")
+	cmd.Flags().StringVar(&attCertOut, "attestation-cert", "", "write PEM-encoded x5c attestation certificate(s) to file")
 	cmd.Flags().BoolVar(&hmacSecret, "hmac-secret", false, "enable the hmac-secret PRF extension on the credential")
 	cmd.Flags().StringVar(&salt1Hex, "salt", "", "hex-encoded 32-byte salt1 for CTAP 2.3 hmac-secret-mc PRF evaluation during registration")
 	cmd.Flags().StringVar(&salt2Hex, "salt2", "", "optional second hex-encoded 32-byte salt2 for hmac-secret-mc (requires --salt)")
@@ -574,6 +646,8 @@ func registerCmd(h Hooks) *cobra.Command {
 	cobrax.RegisterFlagCompletions(cmd, map[string]cobra.CompletionFunc{
 		"algorithm":              CompleteCOSEAlgs,
 		"attestation-format":     CompleteAttestationFormats,
+		"attestation-cert":       cobrax.CompleteFileExts("pem", "crt"),
+		"cred-protect":           CompleteCredProtectLevels,
 		"enterprise-attestation": cobrax.CompleteStatic("1\tvendor-facilitated", "2\tplatform-managed"),
 	})
 	return cmd
@@ -581,13 +655,16 @@ func registerCmd(h Hooks) *cobra.Command {
 
 func assertCmd(h Hooks) *cobra.Command {
 	var (
-		rpID     string
-		allowHex []string
-		uv       bool
-		up       bool
-		salt1Hex string
-		salt2Hex string
-		chalHex  string
+		rpID        string
+		allowHex    []string
+		uv          bool
+		uvBuiltin   bool
+		up          bool
+		getCredBlob bool
+		verifyPEM   string
+		salt1Hex    string
+		salt2Hex    string
+		chalHex     string
 	)
 	cmd := &cobra.Command{
 		Use:   "assert",
@@ -605,6 +682,13 @@ func assertCmd(h Hooks) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			var verifyPub crypto.PublicKey
+			if verifyPEM != "" {
+				verifyPub, err = readPublicKeyPEM(verifyPEM)
+				if err != nil {
+					return err
+				}
+			}
 			var allow []ctap.CredentialDescriptor
 			for _, hexID := range allowHex {
 				id, err := hex.DecodeString(strings.TrimSpace(hexID))
@@ -612,6 +696,11 @@ func assertCmd(h Hooks) *cobra.Command {
 					return clierr.Usage("invalid --allow hex credential ID %q", hexID)
 				}
 				allow = append(allow, ctap.CredentialDescriptor{Type: "public-key", ID: id})
+			}
+
+			var exts map[string]any
+			if getCredBlob {
+				exts = map[string]any{"credBlob": true}
 			}
 
 			return h.WithClient(cmd.Context(), func(c *ctap.Client) error {
@@ -623,22 +712,18 @@ func assertCmd(h Hooks) *cobra.Command {
 					RPID:           rpID,
 					ClientDataHash: cdh,
 					AllowList:      allow,
+					Extensions:     exts,
 					Options:        opts,
 					HMACSecret:     hmacIn,
 				}
-				needPIN := uv
-				if !needPIN {
-					if info, ierr := c.GetInfo(cmd.Context()); ierr == nil && info.Options["clientPin"] && info.Options["alwaysUv"] {
-						needPIN = true
+				needAuth := uv || uvBuiltin
+				if !needAuth {
+					if info, ierr := c.GetInfo(cmd.Context()); ierr == nil && info.Options["alwaysUv"] && (info.Options["clientPin"] || info.Options["uv"]) {
+						needAuth = true
 					}
 				}
-				if needPIN {
-					pin, err := h.Secret(h.PinEnvVar, "FIDO2 PIN: ")
-					if err != nil {
-						return err
-					}
-					defer clear(pin)
-					tok, err := c.GetPINToken(cmd.Context(), pin, ctap.PermGetAssertion, rpID)
+				if needAuth {
+					tok, err := acquireAuthToken(cmd.Context(), h, c, ctap.PermGetAssertion, rpID, uvBuiltin)
 					if err != nil {
 						return err
 					}
@@ -658,8 +743,24 @@ func assertCmd(h Hooks) *cobra.Command {
 					}
 				}()
 
-				hasHMAC1, hasHMAC2 := false, false
-				for _, as := range asserts {
+				if verifyPub != nil {
+					for i := range asserts {
+						if err := ctap.VerifyAssertionWithPublicKey(&asserts[i], 0, verifyPub, rpID, cdh); err != nil {
+							return fmt.Errorf("assertion %d verification failed: %w", i, err)
+						}
+					}
+				}
+
+				hasHMAC1, hasHMAC2, hasCredBlob := false, false, false
+				parsedAD := make([]*ctap.AuthData, len(asserts))
+				for i, as := range asserts {
+					ad, _ := ctap.ParseAuthData(as.AuthData)
+					parsedAD[i] = ad
+					if ad != nil {
+						if _, ok := ad.Extensions["credBlob"].([]byte); ok {
+							hasCredBlob = true
+						}
+					}
 					if as.HMACSecret != nil {
 						hasHMAC1 = true
 						if len(as.HMACSecret.Output2) > 0 {
@@ -673,6 +774,12 @@ func assertCmd(h Hooks) *cobra.Command {
 					hdr = append(hdr, "signature")
 				} else {
 					hdr = append(hdr, "sig bytes")
+				}
+				if verifyPub != nil {
+					hdr = append(hdr, "verified")
+				}
+				if hasCredBlob {
+					hdr = append(hdr, "credBlob")
 				}
 				if hasHMAC1 {
 					hdr = append(hdr, "hmac secret 1")
@@ -691,14 +798,26 @@ func assertCmd(h Hooks) *cobra.Command {
 						userStr = as.User.Name
 					}
 					var count uint32
-					if ad, err := ctap.ParseAuthData(as.AuthData); err == nil {
-						count = ad.SignCount
+					if parsedAD[i] != nil {
+						count = parsedAD[i].SignCount
 					}
 					sigStr := strconv.Itoa(len(as.Signature))
 					if h.verbose() {
 						sigStr = hex.EncodeToString(as.Signature)
 					}
 					row := []string{strconv.Itoa(i), credStr, userStr, strconv.FormatUint(uint64(count), 10), sigStr}
+					if verifyPub != nil {
+						row = append(row, "ok")
+					}
+					if hasCredBlob {
+						cb := "-"
+						if parsedAD[i] != nil {
+							if b, ok := parsedAD[i].Extensions["credBlob"].([]byte); ok {
+								cb = hex.EncodeToString(b)
+							}
+						}
+						row = append(row, cb)
+					}
 					if hasHMAC1 {
 						hs1 := "-"
 						if as.HMACSecret != nil && len(as.HMACSecret.Output1) > 0 {
@@ -721,11 +840,17 @@ func assertCmd(h Hooks) *cobra.Command {
 	}
 	cmd.Flags().StringVar(&rpID, "rp", "", "Relying Party ID (e.g. example.com)")
 	cmd.Flags().StringSliceVar(&allowHex, "allow", nil, "hex credential ID(s) to allow")
-	cmd.Flags().BoolVar(&uv, "uv", false, "require user verification (FIDO2 PIN)")
+	cmd.Flags().BoolVar(&uv, "uv", false, "require user verification (FIDO2 PIN or built-in UV)")
+	cmd.Flags().BoolVar(&uvBuiltin, "uv-builtin", false, "use built-in user verification (fingerprint/biometric) instead of prompting for PIN")
 	cmd.Flags().BoolVar(&up, "up", true, "require user presence (physical touch)")
+	cmd.Flags().BoolVar(&getCredBlob, "get-cred-blob", false, "request stored CTAP 2.1 credBlob extension bytes")
+	cmd.Flags().StringVar(&verifyPEM, "verify", "", "verify assertion signature against a PKIX PEM public key (or certificate) file")
 	cmd.Flags().StringVar(&salt1Hex, "salt", "", "hex-encoded 32-byte salt1 for hmac-secret PRF evaluation")
 	cmd.Flags().StringVar(&salt2Hex, "salt2", "", "optional second hex-encoded 32-byte salt2 for hmac-secret (requires --salt)")
 	cmd.Flags().StringVar(&chalHex, "challenge", "", "hex-encoded 32-byte clientDataHash (default: random)")
+	cobrax.RegisterFlagCompletions(cmd, map[string]cobra.CompletionFunc{
+		"verify": cobrax.CompleteFileExts("pem", "pub", "crt"),
+	})
 	return cmd
 }
 
@@ -883,12 +1008,16 @@ func accessCmd(h Hooks) *cobra.Command {
 					return err
 				}
 				defer tok.Clear()
-				if complexity {
-					err = c.SetPINComplexityPolicy(cmd.Context(), tok, uint(n), true, forceChange)
-				} else {
-					err = c.SetMinPINLength(cmd.Context(), tok, uint(n), rpIDs, forceChange)
+				var complexityPtr *bool
+				if cmd.Flags().Changed("complexity") {
+					complexityPtr = &complexity
 				}
-				if err != nil {
+				if err := c.ConfigureMinPINLength(cmd.Context(), tok, ctap.MinPINLengthConfig{
+					MinPINLength:      uint(n),
+					RPIDs:             rpIDs,
+					ForceChange:       forceChange,
+					EnforceComplexity: complexityPtr,
+				}); err != nil {
 					return err
 				}
 				_, err = fmt.Fprintf(cmd.OutOrStdout(), "minimum FIDO2 PIN length set to %d\n", n)
@@ -977,18 +1106,14 @@ func accessCmd(h Hooks) *cobra.Command {
 			})
 		},
 	})
-	cmd.AddCommand(&cobra.Command{
+	var ppuatUVBuiltin bool
+	ppuatCmd := &cobra.Command{
 		Use:   "ppuat",
 		Short: "obtain a CTAP 2.3 Persistent PIN/UV Auth Token (read-only credential management & identifier decryption)",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			pin, err := h.Secret(h.PinEnvVar, "FIDO2 PIN: ")
-			if err != nil {
-				return err
-			}
-			defer clear(pin)
 			return h.WithClient(cmd.Context(), func(c *ctap.Client) error {
-				tok, err := c.GetPersistentPINToken(cmd.Context(), pin)
+				tok, err := acquirePersistentToken(cmd.Context(), h, c, ppuatUVBuiltin)
 				if err != nil {
 					return err
 				}
@@ -1012,7 +1137,9 @@ func accessCmd(h Hooks) *cobra.Command {
 				return s.Flush()
 			})
 		},
-	})
+	}
+	ppuatCmd.Flags().BoolVar(&ppuatUVBuiltin, "uv-builtin", false, "use built-in user verification (fingerprint/biometric) instead of prompting for PIN")
+	cmd.AddCommand(ppuatCmd)
 	return cmd
 }
 
@@ -1084,6 +1211,147 @@ var CompleteAttestationFormats = cobrax.CompleteStatic(
 	"compound\tWebAuthn Level 3 compound attestation (e.g. classical + PQC)",
 	"none\tno attestation statement",
 )
+
+// CompleteCredProtectLevels provides shell completions for CTAP 2.1 credProtect levels.
+var CompleteCredProtectLevels = cobrax.CompleteStatic(
+	"1\tuserVerificationOptional",
+	"2\tuserVerificationOptionalWithCredentialIDList",
+	"3\tuserVerificationRequired",
+)
+
+func acquireAuthToken(ctx context.Context, h Hooks, c *ctap.Client, perm uint8, rpID string, useUV bool) (*ctap.PINToken, error) {
+	if useUV {
+		if w := h.errWriter(); w != nil {
+			_, _ = fmt.Fprintf(w, "Verify user on your %s...\n", h.DeviceLabel)
+		}
+		return c.GetUVToken(ctx, perm, rpID)
+	}
+	pinEnv := ""
+	if h.PinEnvVar != "" {
+		pinEnv = strings.TrimSpace(os.Getenv(h.PinEnvVar))
+	}
+	if pinEnv == "" {
+		if info, err := c.GetInfo(ctx); err == nil && info.Options["uv"] {
+			if w := h.errWriter(); w != nil {
+				_, _ = fmt.Fprintf(w, "Verify user on your %s...\n", h.DeviceLabel)
+			}
+			tok, err := c.GetUVToken(ctx, perm, rpID)
+			if err == nil {
+				return tok, nil
+			}
+			if !isUVUnsupported(err) {
+				return nil, err
+			}
+		}
+	}
+	pin, err := h.Secret(h.PinEnvVar, "FIDO2 PIN: ")
+	if err != nil {
+		return nil, err
+	}
+	defer clear(pin)
+	return c.GetPINToken(ctx, pin, perm, rpID)
+}
+
+func acquirePersistentToken(ctx context.Context, h Hooks, c *ctap.Client, useUV bool) (*ctap.PINToken, error) {
+	if useUV {
+		if w := h.errWriter(); w != nil {
+			_, _ = fmt.Fprintf(w, "Verify user on your %s...\n", h.DeviceLabel)
+		}
+		return c.GetPersistentUVToken(ctx)
+	}
+	pinEnv := ""
+	if h.PinEnvVar != "" {
+		pinEnv = strings.TrimSpace(os.Getenv(h.PinEnvVar))
+	}
+	if pinEnv == "" {
+		if info, err := c.GetInfo(ctx); err == nil && info.Options["uv"] {
+			if w := h.errWriter(); w != nil {
+				_, _ = fmt.Fprintf(w, "Verify user on your %s...\n", h.DeviceLabel)
+			}
+			tok, err := c.GetPersistentUVToken(ctx)
+			if err == nil {
+				return tok, nil
+			}
+			if !isUVUnsupported(err) {
+				return nil, err
+			}
+		}
+	}
+	pin, err := h.Secret(h.PinEnvVar, "FIDO2 PIN: ")
+	if err != nil {
+		return nil, err
+	}
+	defer clear(pin)
+	return c.GetPersistentPINToken(ctx, pin)
+}
+
+func isUVUnsupported(err error) bool {
+	if errors.Is(err, ctap.ErrUnsupported) {
+		return true
+	}
+	var se ctap.StatusError
+	if errors.As(err, &se) {
+		switch byte(se) {
+		case ctap.StatusUnsupportedOption, ctap.StatusInvalidSubcommand, ctap.StatusNotAllowed:
+			return true
+		}
+	}
+	return false
+}
+
+func parseTextOrHex(val, flagName string) ([]byte, error) {
+	if strings.HasPrefix(val, "hex:") || strings.HasPrefix(val, "HEX:") {
+		b, err := hex.DecodeString(strings.TrimSpace(val[4:]))
+		if err != nil || len(b) == 0 {
+			return nil, clierr.Usage("invalid hex value for %s", flagName)
+		}
+		return b, nil
+	}
+	return []byte(val), nil
+}
+
+func readPublicKeyPEM(path string) (crypto.PublicKey, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	for len(raw) > 0 {
+		var blk *pem.Block
+		blk, raw = pem.Decode(raw)
+		if blk == nil {
+			break
+		}
+		switch blk.Type {
+		case "PUBLIC KEY":
+			return x509.ParsePKIXPublicKey(blk.Bytes)
+		case "CERTIFICATE":
+			cert, err := x509.ParseCertificate(blk.Bytes)
+			if err != nil {
+				return nil, err
+			}
+			return cert.PublicKey, nil
+		}
+	}
+	return nil, clierr.Usage("%s contains no PEM PUBLIC KEY or CERTIFICATE block", path)
+}
+
+func asUintVal(v any) uint {
+	switch x := v.(type) {
+	case uint:
+		return x
+	case uint64:
+		return uint(x)
+	case int:
+		if x > 0 {
+			return uint(x)
+		}
+	case int64:
+		if x > 0 {
+			return uint(x)
+		}
+	}
+	return 0
+}
 
 func parseCOSEAlg(name string) (int, error) {
 	alg, err := ctap.ParseCOSEAlg(name)

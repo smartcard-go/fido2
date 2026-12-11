@@ -4,8 +4,8 @@ go 1.27
 
 require (
 	github.com/smartcard-go/clikit v0.0.0-20261211094228-284ea82229ea
-	github.com/smartcard-go/ctap v0.0.0-20261211120552-df864bbb8c07
-	github.com/smartcard-go/hid v0.0.0-20261211110559-0e2fd13259f6
+	github.com/smartcard-go/ctap v0.0.0-20261211142218-4db09ff35a58
+	github.com/smartcard-go/hid v0.0.0-20261211141821-c3dc91b4d61b
 	github.com/smartcard-go/pcsc v0.0.3-0.20261210092439-16830a802d00
 	github.com/spf13/cobra v1.10.2
 )
