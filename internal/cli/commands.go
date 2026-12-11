@@ -1,17 +1,21 @@
 package cli
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/smartcard-go/clikit/clierr"
 	"github.com/smartcard-go/clikit/sheet"
 	"github.com/smartcard-go/clikit/termio"
 	"github.com/smartcard-go/ctap"
+	"github.com/smartcard-go/hid"
 	"github.com/spf13/cobra"
 )
 
@@ -847,15 +851,106 @@ func (a *App) resetCmd() *cobra.Command {
 			if err := a.Prompter.Confirm(force, "Factory-reset FIDO2 authenticator and erase ALL credentials and PIN?"); err != nil {
 				return err
 			}
-			return a.withClient(cmd.Context(), func(_ ctap.DeviceDescriptor, c *ctap.Client) error {
-				if err := c.Reset(cmd.Context()); err != nil {
-					return err
-				}
-				_, err := fmt.Fprintln(cmd.OutOrStdout(), "FIDO2 authenticator reset")
-				return err
+			var desc ctap.DeviceDescriptor
+			err := a.withClient(cmd.Context(), func(d ctap.DeviceDescriptor, c *ctap.Client) error {
+				desc = d
+				return c.Reset(cmd.Context())
 			})
+			if err == nil {
+				_, err = fmt.Fprintln(cmd.OutOrStdout(), "FIDO2 authenticator reset")
+				return err
+			}
+			var se ctap.StatusError
+			if !errors.As(err, &se) || byte(se) != ctap.StatusNotAllowed {
+				return err
+			}
+			if desc.Transport != ctap.TransportHID {
+				return fmt.Errorf("%w: remove the authenticator from the reader and re-tap within 5 seconds", err)
+			}
+			beforeDevs, discoverErr := hid.EnumerateFIDO()
+			if discoverErr != nil || len(beforeDevs) == 0 {
+				return err
+			}
+			newPath, err := waitForFIDOReinsert(cmd.Context(), beforeDevs, a.Err)
+			if err != nil {
+				return err
+			}
+			if err := a.resetReinsertedHID(cmd.Context(), newPath); err != nil {
+				return err
+			}
+			_, err = fmt.Fprintln(cmd.OutOrStdout(), "FIDO2 authenticator reset")
+			return err
 		},
 	}
 	cmd.Flags().BoolVarP(&force, "force", "f", false, "skip confirmation prompt")
 	return cmd
+}
+
+func waitForFIDOReinsert(ctx context.Context, before []hid.DeviceInfo, errW interface{ Write([]byte) (int, error) }) (string, error) {
+	initial := make(map[string]bool, len(before))
+	for _, d := range before {
+		initial[d.Path] = true
+	}
+	if errW != nil {
+		_, _ = fmt.Fprintln(errW, "Remove and re-insert your authenticator...")
+	}
+	ticker := time.NewTicker(150 * time.Millisecond)
+	defer ticker.Stop()
+
+	removed := false
+	var afterRemove map[string]bool
+	for {
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-ticker.C:
+			devs, err := hid.EnumerateFIDO()
+			if err != nil {
+				continue
+			}
+			cur := make(map[string]bool, len(devs))
+			for _, d := range devs {
+				cur[d.Path] = true
+			}
+			if !removed {
+				for p := range initial {
+					if !cur[p] {
+						removed = true
+						afterRemove = cur
+						break
+					}
+				}
+				continue
+			}
+			for _, d := range devs {
+				if !afterRemove[d.Path] {
+					return d.Path, nil
+				}
+			}
+		}
+	}
+}
+
+func (a *App) resetReinsertedHID(ctx context.Context, path string) error {
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		err := ctap.WithDescriptor(ctx, ctap.DeviceDescriptor{Transport: ctap.TransportHID, Path: path}, func(c *ctap.Client) error {
+			if a.Err != nil {
+				_, _ = fmt.Fprintln(a.Err, "Touch your authenticator to confirm reset...")
+			}
+			return c.Reset(ctx)
+		})
+		if err == nil {
+			return nil
+		}
+		if (errors.Is(err, hid.ErrNotFound) || errors.Is(err, hid.ErrPermission)) && time.Now().Before(deadline) {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(150 * time.Millisecond):
+				continue
+			}
+		}
+		return err
+	}
 }
