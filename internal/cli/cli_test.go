@@ -188,32 +188,35 @@ func TestFIDO2CLI_CTAP23(t *testing.T) {
 		Product:   "CTAP 2.3 Authenticator",
 	}, auth.HIDHandler())
 
-	// 1. Info shows CTAP 2.3 fields.
-	infoOut, _, err := runFIDO2(t, "", "info")
+	// 1. Info shows CTAP 2.3 + PQC ML-DSA fields and --trace logs CTAP2 frames.
+	infoOut, infoErr, err := runFIDO2(t, "", "info", "--trace", "-v")
 	if err != nil {
-		t.Fatalf("info: %v", err)
+		t.Fatalf("info --trace: %v", err)
 	}
-	for _, want := range []string{"FIDO_2_3", "Persistent auth token", "Config commands", "enableLongTouchForReset (4)", "Device identifier", "Cred store state"} {
+	for _, want := range []string{"FIDO_2_3", "ML-DSA-65 (-49)", "Persistent auth token", "Config commands", "enableLongTouchForReset (4)", "Device identifier", "Cred store state", "Options"} {
 		if !strings.Contains(infoOut, want) {
 			t.Fatalf("info missing %q in:\n%s", want, infoOut)
 		}
+	}
+	if !strings.Contains(infoErr, "> CTAP2 04") {
+		t.Fatalf("expected CTAP2 trace in stderr, got: %q", infoErr)
 	}
 
 	// 2. Set PIN and obtain PPUAT.
 	t.Setenv("FIDO2_NEW_PIN", "654321")
 	t.Setenv("FIDO2_PIN", "654321")
-	if _, _, err := runFIDO2(t, "", "pin", "set"); err != nil {
-		t.Fatalf("pin set: %v", err)
+	if _, _, err := runFIDO2(t, "", "access", "set-pin"); err != nil {
+		t.Fatalf("access set-pin: %v", err)
 	}
-	ppuatOut, _, err := runFIDO2(t, "", "pin", "ppuat")
+	ppuatOut, _, err := runFIDO2(t, "", "access", "ppuat")
 	if err != nil {
-		t.Fatalf("pin ppuat: %v", err)
+		t.Fatalf("access ppuat: %v", err)
 	}
 	ppuatHex := fieldValue(ppuatOut, "PPUAT")
 	devID := fieldValue(ppuatOut, "Device identifier")
 	state1 := fieldValue(ppuatOut, "Cred store state")
 	if len(ppuatHex) != 64 || len(devID) != 32 || len(state1) != 32 {
-		t.Fatalf("unexpected pin ppuat output:\n%s", ppuatOut)
+		t.Fatalf("unexpected access ppuat output:\n%s", ppuatOut)
 	}
 
 	// 3. info --ppuat decrypts Device identifier and Cred store state.
@@ -222,24 +225,27 @@ func TestFIDO2CLI_CTAP23(t *testing.T) {
 		t.Fatalf("info --ppuat = (%q, %v)", infoDec, err)
 	}
 
-	// 4. Register with attestationFormatsPreference + hmac-secret-mc + thirdPartyPayment + pinComplexityPolicy.
+	// 4. Register PQC ML-DSA-65 credential with compound attestation + hmac-secret-mc + thirdPartyPayment + pinComplexityPolicy.
 	salt1 := strings.Repeat("aa", 32)
 	salt2 := strings.Repeat("bb", 32)
 	regOut, _, err := runFIDO2(t, "", "register",
 		"--rp", "shop.example",
 		"--user", "dana",
-		"--attestation-format", "none,packed",
+		"--algorithm", "mldsa65",
+		"--attestation-format", "compound,packed",
 		"--salt", salt1,
 		"--salt2", salt2,
 		"--third-party-payment",
 		"--pin-complexity",
 	)
 	if err != nil {
-		t.Fatalf("register CTAP 2.3: %v", err)
+		t.Fatalf("register CTAP 2.3 ML-DSA-65: %v", err)
 	}
+	credID := fieldValue(regOut, "Credential ID")
 	mcOut1 := fieldValue(regOut, "HMAC secret 1")
 	mcOut2 := fieldValue(regOut, "HMAC secret 2")
-	if fieldValue(regOut, "Format") != "none" || len(mcOut1) != 64 || len(mcOut2) != 64 || !strings.Contains(regOut, "Third-party payment") {
+	if fieldValue(regOut, "Format") != "compound" || !strings.Contains(regOut, "ML-DSA-65 (-49)") || !strings.Contains(regOut, "AKP (ML-DSA-65)") ||
+		len(credID) == 0 || len(mcOut1) != 64 || len(mcOut2) != 64 || !strings.Contains(regOut, "Third-party payment") {
 		t.Fatalf("unexpected register output:\n%s", regOut)
 	}
 
@@ -249,25 +255,37 @@ func TestFIDO2CLI_CTAP23(t *testing.T) {
 		t.Fatalf("assert --salt = (%q, %v), want %s and %s", assertOut, err, mcOut1, mcOut2)
 	}
 
-	// 6. Read-only credential management works with --ppuat and no PIN.
+	// 6. Read-only credential management (info, list, show <PREFIX>, show --pem) works with --ppuat and no PIN,
+	//    and exports a standard RFC 9881 ML-DSA-65 PKIX PEM public key!
 	t.Setenv("FIDO2_PIN", "")
 	if out, _, err := runFIDO2(t, "", "credentials", "info", "--ppuat", ppuatHex); err != nil || !strings.Contains(out, "Existing passkeys") {
 		t.Fatalf("credentials info --ppuat = (%q, %v)", out, err)
 	}
-	if out, _, err := runFIDO2(t, "", "credentials", "list", "--ppuat", ppuatHex); err != nil || !strings.Contains(out, "shop.example") {
-		t.Fatalf("credentials list --ppuat = (%q, %v)", out, err)
+	if out, _, err := runFIDO2(t, "", "credentials", "list", "--ppuat", ppuatHex, "-v"); err != nil || !strings.Contains(out, "shop.example") || !strings.Contains(out, "ML-DSA-65") {
+		t.Fatalf("credentials list --ppuat -v = (%q, %v)", out, err)
+	}
+	showOut, _, err := runFIDO2(t, "", "credentials", "show", credID[:8], "--ppuat", ppuatHex)
+	if err != nil || !strings.Contains(showOut, "ML-DSA-65 (-49)") || !strings.Contains(showOut, "AKP (ML-DSA-65)") || !strings.Contains(showOut, "-----BEGIN PUBLIC KEY-----") {
+		t.Fatalf("credentials show --ppuat = (%q, %v)", showOut, err)
+	}
+	pemOut, _, err := runFIDO2(t, "", "credentials", "show", credID[:8], "--ppuat", ppuatHex, "--pem")
+	if err != nil || !strings.HasPrefix(pemOut, "-----BEGIN PUBLIC KEY-----") {
+		t.Fatalf("credentials show --pem = (%q, %v)", pemOut, err)
 	}
 
-	// 7. EnableLongTouchForReset + reset notice + completion.
+	// 7. EnableLongTouchForReset + completions + reset notice.
 	t.Setenv("FIDO2_PIN", "654321")
 	if out, _, err := runFIDO2(t, "", "authenticator", "enable-long-touch-reset"); err != nil || !strings.Contains(out, "long touch for reset enabled") {
 		t.Fatalf("authenticator enable-long-touch-reset = (%q, %v)", out, err)
 	}
-	if compOut, _, err := runFIDO2(t, "", "__complete", "register", "--attestation-format", ""); err != nil || !strings.Contains(compOut, "packed") {
+	if compOut, _, err := runFIDO2(t, "", "__complete", "register", "--attestation-format", ""); err != nil || !strings.Contains(compOut, "compound") {
 		t.Fatalf("attestation-format completion = (%q, %v)", compOut, err)
 	}
+	if compOut, _, err := runFIDO2(t, "", "__complete", "register", "--algorithm", ""); err != nil || !strings.Contains(compOut, "mldsa65") {
+		t.Fatalf("algorithm completion = (%q, %v)", compOut, err)
+	}
 	resetOut, resetErr, err := runFIDO2(t, "", "reset", "--force")
-	if err != nil || !strings.Contains(resetOut, "FIDO2 authenticator reset") || !strings.Contains(resetErr, "5-second long touch") {
+	if err != nil || !strings.Contains(resetOut, "FIDO2 reset complete") || !strings.Contains(resetErr, "5-second long touch") {
 		t.Fatalf("reset = (%q, %q, %v)", resetOut, resetErr, err)
 	}
 }
