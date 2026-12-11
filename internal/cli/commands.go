@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -54,11 +55,19 @@ func (a *App) listCmd() *cobra.Command {
 }
 
 func (a *App) infoCmd() *cobra.Command {
-	return &cobra.Command{
+	var ppuatHex string
+	cmd := &cobra.Command{
 		Use:   "info",
-		Short: "show authenticator info across CTAP 1.0, 2.0, 2.1, and 2.2",
+		Short: "show authenticator info across CTAP 1.0, 2.0, 2.1, and 2.3",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			ppuat, hasPPUAT, err := parsePPUATFlag(ppuatHex)
+			if err != nil {
+				return err
+			}
+			if hasPPUAT {
+				defer ppuat.Clear()
+			}
 			return a.withClient(cmd.Context(), func(desc ctap.DeviceDescriptor, c *ctap.Client) error {
 				i, err := c.GetInfo(cmd.Context())
 				if err != nil {
@@ -87,10 +96,19 @@ func (a *App) infoCmd() *cobra.Command {
 					s.Row("PIN length", rangeStr)
 				}
 				if i.PINComplexityPolicy != nil {
-					s.Row("PIN complexity (CTAP 2.2)", strconv.FormatBool(*i.PINComplexityPolicy))
+					s.Row("PIN complexity", strconv.FormatBool(*i.PINComplexityPolicy))
+				}
+				if u := i.PINComplexityPolicyURLString(); u != "" {
+					s.Row("PIN complexity URL", u)
 				}
 				if i.Options["alwaysUv"] {
 					s.Row("Always UV", "enabled")
+				}
+				if i.UVCountSinceLastPinEntry != nil {
+					s.Row("UV count since PIN", strconv.FormatUint(uint64(*i.UVCountSinceLastPinEntry), 10))
+				}
+				if i.SupportsPersistentAuthToken() {
+					s.Row("Persistent auth token", "supported")
 				}
 				if i.RemainingDiscoverableCreds != nil {
 					s.Row("Remaining passkeys", strconv.FormatUint(uint64(*i.RemainingDiscoverableCreds), 10))
@@ -101,10 +119,47 @@ func (a *App) infoCmd() *cobra.Command {
 				if len(i.AttestationFormats) > 0 {
 					s.Row("Attestation formats", strings.Join(i.AttestationFormats, ", "))
 				}
+				if i.LongTouchForReset {
+					s.Row("Long touch for reset", "true (5s)")
+				}
+				if len(i.TransportsForReset) > 0 {
+					s.Row("Reset transports", strings.Join(i.TransportsForReset, ", "))
+				}
+				if len(i.EncIdentifier) > 0 {
+					if hasPPUAT {
+						id, err := ppuat.DecryptIdentifier(i.EncIdentifier)
+						if err != nil {
+							return fmt.Errorf("decrypt encIdentifier: %w", err)
+						}
+						s.Row("Device identifier", hex.EncodeToString(id))
+					} else {
+						s.Row("Device identifier", fmt.Sprintf("encrypted (%d bytes; pass --ppuat to decrypt)", len(i.EncIdentifier)))
+					}
+				}
+				if len(i.EncCredStoreState) > 0 {
+					if hasPPUAT {
+						st, err := ppuat.DecryptCredStoreState(i.EncCredStoreState)
+						if err != nil {
+							return fmt.Errorf("decrypt encCredStoreState: %w", err)
+						}
+						s.Row("Cred store state", hex.EncodeToString(st))
+					} else {
+						s.Row("Cred store state", fmt.Sprintf("encrypted (%d bytes; pass --ppuat to decrypt)", len(i.EncCredStoreState)))
+					}
+				}
+				if len(i.AuthenticatorConfigCommands) > 0 {
+					cmds := make([]string, len(i.AuthenticatorConfigCommands))
+					for idx, cid := range i.AuthenticatorConfigCommands {
+						cmds[idx] = formatConfigCommand(cid)
+					}
+					s.Row("Config commands", strings.Join(cmds, ", "))
+				}
 				return s.Flush()
 			})
 		},
 	}
+	cmd.Flags().StringVar(&ppuatHex, "ppuat", "", "hex-encoded CTAP 2.3 Persistent PIN/UV Auth Token to decrypt encIdentifier and encCredStoreState (or FIDO2_PPUAT)")
+	return cmd
 }
 
 func (a *App) winkCmd() *cobra.Command {
@@ -128,7 +183,7 @@ func (a *App) winkCmd() *cobra.Command {
 func (a *App) pinCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "pin",
-		Short: "manage FIDO2 PIN, retries, minimum length, and CTAP 2.2 complexity policy",
+		Short: "manage FIDO2 PIN, retries, minimum length, CTAP 2.3 complexity policy, and PPUAT",
 	}
 	cmd.AddCommand(&cobra.Command{
 		Use:   "retries",
@@ -211,7 +266,7 @@ func (a *App) pinCmd() *cobra.Command {
 	)
 	minLenCmd := &cobra.Command{
 		Use:   "set-min-length <LENGTH>",
-		Short: "set minimum PIN length (CTAP 2.1) and optional CTAP 2.2 complexity policy",
+		Short: "set minimum PIN length (CTAP 2.1) and optional CTAP 2.3 complexity policy",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			n, err := strconv.ParseUint(args[0], 10, 8)
@@ -244,20 +299,12 @@ func (a *App) pinCmd() *cobra.Command {
 	}
 	minLenCmd.Flags().StringSliceVar(&rpIDs, "rp-id", nil, "RP ID(s) allowed to query minPINLength")
 	minLenCmd.Flags().BoolVar(&forceChange, "force-change", false, "require PIN change before next use")
-	minLenCmd.Flags().BoolVar(&complexity, "complexity", false, "enable CTAP 2.2 PIN complexity policy")
+	minLenCmd.Flags().BoolVar(&complexity, "complexity", false, "enable CTAP 2.3 PIN complexity policy")
 	cmd.AddCommand(minLenCmd)
-	return cmd
-}
 
-func (a *App) credentialsCmd() *cobra.Command {
-	cmd := &cobra.Command{
-		Use:     "credentials",
-		Aliases: []string{"creds", "passkeys"},
-		Short:   "manage discoverable credentials (passkeys) via CTAP 2.1 / 2.1-PRE",
-	}
 	cmd.AddCommand(&cobra.Command{
-		Use:   "info",
-		Short: "show discoverable credential storage counts",
+		Use:   "ppuat",
+		Short: "obtain a CTAP 2.3 Persistent PIN/UV Auth Token (read-only credential management & identifier decryption)",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			pin, err := a.Prompter.Secret("FIDO2_PIN", "FIDO2 PIN: ")
@@ -266,7 +313,48 @@ func (a *App) credentialsCmd() *cobra.Command {
 			}
 			defer clear(pin)
 			return a.withClient(cmd.Context(), func(_ ctap.DeviceDescriptor, c *ctap.Client) error {
-				tok, err := c.GetPINToken(cmd.Context(), pin, ctap.PermCredentialManagement, "")
+				tok, err := c.GetPersistentPINToken(cmd.Context(), pin)
+				if err != nil {
+					return err
+				}
+				defer tok.Clear()
+				s := sheet.New(cmd.OutOrStdout())
+				s.Row("PPUAT", hex.EncodeToString(tok.Token))
+				s.Row("Protocol", strconv.FormatUint(uint64(tok.Protocol), 10))
+				s.Row("Permissions", "pcmr (0x40)")
+				if info, ierr := c.GetInfo(cmd.Context()); ierr == nil {
+					if len(info.EncIdentifier) > 0 {
+						if id, derr := tok.DecryptIdentifier(info.EncIdentifier); derr == nil {
+							s.Row("Device identifier", hex.EncodeToString(id))
+						}
+					}
+					if len(info.EncCredStoreState) > 0 {
+						if st, derr := tok.DecryptCredStoreState(info.EncCredStoreState); derr == nil {
+							s.Row("Cred store state", hex.EncodeToString(st))
+						}
+					}
+				}
+				return s.Flush()
+			})
+		},
+	})
+	return cmd
+}
+
+func (a *App) credentialsCmd() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:     "credentials",
+		Aliases: []string{"creds", "passkeys"},
+		Short:   "manage discoverable credentials (passkeys) via CTAP 2.1 / 2.3",
+	}
+	var infoPPUAT string
+	infoCmd := &cobra.Command{
+		Use:   "info",
+		Short: "show discoverable credential storage counts",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return a.withClient(cmd.Context(), func(_ ctap.DeviceDescriptor, c *ctap.Client) error {
+				tok, err := a.credMgmtToken(cmd.Context(), c, infoPPUAT, true)
 				if err != nil {
 					return err
 				}
@@ -281,19 +369,18 @@ func (a *App) credentialsCmd() *cobra.Command {
 				return s.Flush()
 			})
 		},
-	})
-	cmd.AddCommand(&cobra.Command{
+	}
+	infoCmd.Flags().StringVar(&infoPPUAT, "ppuat", "", "hex-encoded CTAP 2.3 Persistent PIN/UV Auth Token (or FIDO2_PPUAT)")
+	cmd.AddCommand(infoCmd)
+
+	var listPPUAT string
+	listCmd := &cobra.Command{
 		Use:   "list",
 		Short: "list all stored discoverable credentials",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			pin, err := a.Prompter.Secret("FIDO2_PIN", "FIDO2 PIN: ")
-			if err != nil {
-				return err
-			}
-			defer clear(pin)
 			return a.withClient(cmd.Context(), func(_ ctap.DeviceDescriptor, c *ctap.Client) error {
-				tok, err := c.GetPINToken(cmd.Context(), pin, ctap.PermCredentialManagement, "")
+				tok, err := a.credMgmtToken(cmd.Context(), c, listPPUAT, true)
 				if err != nil {
 					return err
 				}
@@ -318,7 +405,9 @@ func (a *App) credentialsCmd() *cobra.Command {
 				return s.Flush()
 			})
 		},
-	})
+	}
+	listCmd.Flags().StringVar(&listPPUAT, "ppuat", "", "hex-encoded CTAP 2.3 Persistent PIN/UV Auth Token (or FIDO2_PPUAT)")
+	cmd.AddCommand(listCmd)
 	var force bool
 	delCmd := &cobra.Command{
 		Use:     "delete <CREDENTIAL-ID-HEX>",
@@ -619,7 +708,7 @@ func (a *App) blobsCmd() *cobra.Command {
 func (a *App) authenticatorCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "authenticator",
-		Short: "configure CTAP 2.1/2.2 authenticator policies (AlwaysUV, Enterprise Attestation)",
+		Short: "configure CTAP 2.1/2.3 authenticator policies (AlwaysUV, Enterprise Attestation, Long Touch Reset)",
 	}
 	cmd.AddCommand(&cobra.Command{
 		Use:   "toggle-always-uv",
@@ -669,6 +758,30 @@ func (a *App) authenticatorCmd() *cobra.Command {
 					return err
 				}
 				_, err = fmt.Fprintln(cmd.OutOrStdout(), "enterprise attestation enabled")
+				return err
+			})
+		},
+	})
+	cmd.AddCommand(&cobra.Command{
+		Use:   "enable-long-touch-reset",
+		Short: "require a CTAP 2.3 5-second long touch to confirm factory reset",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			pin, err := a.Prompter.Secret("FIDO2_PIN", "FIDO2 PIN: ")
+			if err != nil {
+				return err
+			}
+			defer clear(pin)
+			return a.withClient(cmd.Context(), func(_ ctap.DeviceDescriptor, c *ctap.Client) error {
+				tok, err := c.GetPINToken(cmd.Context(), pin, ctap.PermAuthenticatorConfig, "")
+				if err != nil {
+					return err
+				}
+				defer tok.Clear()
+				if err := c.EnableLongTouchForReset(cmd.Context(), tok); err != nil {
+					return err
+				}
+				_, err = fmt.Fprintln(cmd.OutOrStdout(), "long touch for reset enabled")
 				return err
 			})
 		},
@@ -762,38 +875,106 @@ func (a *App) u2fCmd() *cobra.Command {
 
 func (a *App) registerCmd() *cobra.Command {
 	var (
-		rpID        string
-		userName    string
-		displayName string
-		resident    bool
+		rpID              string
+		userName          string
+		displayName       string
+		resident          bool
+		uv                bool
+		attFormats        []string
+		hmacSecret        bool
+		salt1Hex          string
+		salt2Hex          string
+		thirdPartyPayment bool
+		pinComplexity     bool
 	)
 	cmd := &cobra.Command{
 		Use:   "register",
-		Short: "create a test WebAuthn/CTAP2 credential (MakeCredential)",
+		Short: "create a WebAuthn/CTAP2 credential (MakeCredential)",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if rpID == "" || userName == "" {
 				return clierr.Usage("--rp and --user are required")
 			}
+			hmacIn, err := parseHMACSecretFlags(salt1Hex, salt2Hex)
+			if err != nil {
+				return err
+			}
 			var cdh [32]byte
 			_, _ = rand.Read(cdh[:])
 			uid := make([]byte, 16)
 			_, _ = rand.Read(uid)
+
+			exts := map[string]any{}
+			if hmacSecret || hmacIn != nil {
+				exts["hmac-secret"] = true
+			}
+			if thirdPartyPayment {
+				exts["thirdPartyPayment"] = true
+			}
+			if pinComplexity {
+				exts["pinComplexityPolicy"] = true
+			}
+
 			return a.withClient(cmd.Context(), func(_ ctap.DeviceDescriptor, c *ctap.Client) error {
-				resp, err := c.MakeCredential(cmd.Context(), ctap.MakeCredentialRequest{
-					ClientDataHash: cdh[:],
-					RP:             ctap.RelyingParty{ID: rpID, Name: rpID},
-					User:           ctap.UserEntity{ID: uid, Name: userName, DisplayName: displayName},
-					Options:        map[string]bool{"rk": resident},
-				})
+				req := ctap.MakeCredentialRequest{
+					ClientDataHash:               cdh[:],
+					RP:                           ctap.RelyingParty{ID: rpID, Name: rpID},
+					User:                         ctap.UserEntity{ID: uid, Name: userName, DisplayName: displayName},
+					Extensions:                   exts,
+					Options:                      map[string]bool{"rk": resident},
+					AttestationFormatsPreference: attFormats,
+					HMACSecret:                   hmacIn,
+				}
+				needPIN := uv
+				if !needPIN {
+					if info, ierr := c.GetInfo(cmd.Context()); ierr == nil && info.Options["clientPin"] && (resident || info.Options["alwaysUv"]) {
+						needPIN = true
+					}
+				}
+				if needPIN {
+					pin, err := a.Prompter.Secret("FIDO2_PIN", "FIDO2 PIN: ")
+					if err != nil {
+						return err
+					}
+					defer clear(pin)
+					tok, err := c.GetPINToken(cmd.Context(), pin, ctap.PermMakeCredential, rpID)
+					if err != nil {
+						return err
+					}
+					defer tok.Clear()
+					req.PinToken = tok
+				}
+
+				resp, err := c.MakeCredential(cmd.Context(), req)
 				if err != nil {
 					return err
 				}
+				if resp.HMACSecret != nil {
+					defer resp.HMACSecret.Clear()
+				}
+				ad, _ := ctap.ParseAuthData(resp.AuthData)
 				s := sheet.New(cmd.OutOrStdout())
 				s.Row("RP", rpID)
 				s.Row("User", userName)
+				if ad != nil && len(ad.CredentialID) > 0 {
+					s.Row("Credential ID", hex.EncodeToString(ad.CredentialID))
+				}
 				s.Row("Format", resp.Format)
 				s.Row("AuthData", fmt.Sprintf("%d bytes", len(resp.AuthData)))
+				if resp.HMACSecret != nil {
+					s.Row("HMAC secret 1", hex.EncodeToString(resp.HMACSecret.Output1))
+					if len(resp.HMACSecret.Output2) > 0 {
+						s.Row("HMAC secret 2", hex.EncodeToString(resp.HMACSecret.Output2))
+					}
+				}
+				if ad != nil && ad.Extensions != nil {
+					if v, ok := ad.Extensions["thirdPartyPayment"].(bool); ok {
+						s.Row("Third-party payment", strconv.FormatBool(v))
+					}
+					if v, ok := ad.Extensions["pinComplexityPolicy"].(bool); ok {
+						s.Row("PIN complexity", strconv.FormatBool(v))
+					}
+				}
 				return s.Flush()
 			})
 		},
@@ -802,11 +983,23 @@ func (a *App) registerCmd() *cobra.Command {
 	cmd.Flags().StringVar(&userName, "user", "", "user account name")
 	cmd.Flags().StringVar(&displayName, "display-name", "", "user display name")
 	cmd.Flags().BoolVar(&resident, "resident", true, "create a discoverable credential (passkey)")
+	cmd.Flags().BoolVar(&uv, "uv", false, "require user verification (FIDO2 PIN)")
+	cmd.Flags().StringSliceVar(&attFormats, "attestation-format", nil, "preferred CTAP 2.3 attestation format(s) in priority order (packed, fido-u2f, none)")
+	cmd.Flags().BoolVar(&hmacSecret, "hmac-secret", false, "enable the hmac-secret PRF extension on the credential")
+	cmd.Flags().StringVar(&salt1Hex, "salt", "", "hex-encoded 32-byte salt1 for CTAP 2.3 hmac-secret-mc PRF evaluation during registration")
+	cmd.Flags().StringVar(&salt2Hex, "salt2", "", "optional second hex-encoded 32-byte salt2 for hmac-secret-mc (requires --salt)")
+	cmd.Flags().BoolVar(&thirdPartyPayment, "third-party-payment", false, "request CTAP 2.3 thirdPartyPayment (Secure Payment Confirmation) extension")
+	cmd.Flags().BoolVar(&pinComplexity, "pin-complexity", false, "request CTAP 2.3 pinComplexityPolicy extension output")
 	return cmd
 }
 
 func (a *App) assertCmd() *cobra.Command {
-	var rpID string
+	var (
+		rpID     string
+		uv       bool
+		salt1Hex string
+		salt2Hex string
+	)
 	cmd := &cobra.Command{
 		Use:   "assert",
 		Short: "request a WebAuthn/CTAP2 assertion (GetAssertion) for an RP",
@@ -815,30 +1008,98 @@ func (a *App) assertCmd() *cobra.Command {
 			if rpID == "" {
 				return clierr.Usage("--rp is required")
 			}
+			hmacIn, err := parseHMACSecretFlags(salt1Hex, salt2Hex)
+			if err != nil {
+				return err
+			}
 			var cdh [32]byte
 			_, _ = rand.Read(cdh[:])
 			return a.withClient(cmd.Context(), func(_ ctap.DeviceDescriptor, c *ctap.Client) error {
-				asserts, err := c.GetAssertion(cmd.Context(), ctap.GetAssertionRequest{
+				req := ctap.GetAssertionRequest{
 					RPID:           rpID,
 					ClientDataHash: cdh[:],
-				})
+					HMACSecret:     hmacIn,
+				}
+				needPIN := uv
+				if !needPIN {
+					if info, ierr := c.GetInfo(cmd.Context()); ierr == nil && info.Options["clientPin"] && info.Options["alwaysUv"] {
+						needPIN = true
+					}
+				}
+				if needPIN {
+					pin, err := a.Prompter.Secret("FIDO2_PIN", "FIDO2 PIN: ")
+					if err != nil {
+						return err
+					}
+					defer clear(pin)
+					tok, err := c.GetPINToken(cmd.Context(), pin, ctap.PermGetAssertion, rpID)
+					if err != nil {
+						return err
+					}
+					defer tok.Clear()
+					req.PinToken = tok
+				}
+
+				asserts, err := c.GetAssertion(cmd.Context(), req)
 				if err != nil {
 					return err
 				}
+				defer func() {
+					for i := range asserts {
+						if asserts[i].HMACSecret != nil {
+							asserts[i].HMACSecret.Clear()
+						}
+					}
+				}()
+
+				hasHMAC1, hasHMAC2 := false, false
+				for _, as := range asserts {
+					if as.HMACSecret != nil {
+						hasHMAC1 = true
+						if len(as.HMACSecret.Output2) > 0 {
+							hasHMAC2 = true
+						}
+					}
+				}
 				s := sheet.New(cmd.OutOrStdout())
-				s.Header("#", "user", "signature bytes")
+				hdr := []string{"#", "user", "signature bytes"}
+				if hasHMAC1 {
+					hdr = append(hdr, "hmac secret 1")
+				}
+				if hasHMAC2 {
+					hdr = append(hdr, "hmac secret 2")
+				}
+				s.Header(hdr...)
 				for i, as := range asserts {
 					u := "-"
 					if as.User != nil && as.User.Name != "" {
 						u = as.User.Name
 					}
-					s.Row(strconv.Itoa(i), u, strconv.Itoa(len(as.Signature)))
+					row := []string{strconv.Itoa(i), u, strconv.Itoa(len(as.Signature))}
+					if hasHMAC1 {
+						hs1 := "-"
+						if as.HMACSecret != nil && len(as.HMACSecret.Output1) > 0 {
+							hs1 = hex.EncodeToString(as.HMACSecret.Output1)
+						}
+						row = append(row, hs1)
+					}
+					if hasHMAC2 {
+						hs2 := "-"
+						if as.HMACSecret != nil && len(as.HMACSecret.Output2) > 0 {
+							hs2 = hex.EncodeToString(as.HMACSecret.Output2)
+						}
+						row = append(row, hs2)
+					}
+					s.Row(row...)
 				}
 				return s.Flush()
 			})
 		},
 	}
 	cmd.Flags().StringVar(&rpID, "rp", "", "Relying Party ID (e.g. example.com)")
+	cmd.Flags().BoolVar(&uv, "uv", false, "require user verification (FIDO2 PIN)")
+	cmd.Flags().StringVar(&salt1Hex, "salt", "", "hex-encoded 32-byte salt1 for hmac-secret PRF evaluation")
+	cmd.Flags().StringVar(&salt2Hex, "salt2", "", "optional second hex-encoded 32-byte salt2 for hmac-secret (requires --salt)")
 	return cmd
 }
 
@@ -855,6 +1116,9 @@ func (a *App) resetCmd() *cobra.Command {
 			var desc ctap.DeviceDescriptor
 			err := a.withClient(cmd.Context(), func(d ctap.DeviceDescriptor, c *ctap.Client) error {
 				desc = d
+				if info, ierr := c.GetInfo(cmd.Context()); ierr == nil && info.LongTouchForReset && a.Err != nil {
+					_, _ = fmt.Fprintln(a.Err, "Note: this authenticator requires a 5-second long touch to confirm reset.")
+				}
 				return c.Reset(cmd.Context())
 			})
 			if err == nil {
@@ -885,6 +1149,81 @@ func (a *App) resetCmd() *cobra.Command {
 	}
 	cmd.Flags().BoolVarP(&force, "force", "f", false, "skip confirmation prompt")
 	return cmd
+}
+
+func (a *App) credMgmtToken(ctx context.Context, c *ctap.Client, ppuatHex string, readOnly bool) (*ctap.PINToken, error) {
+	if readOnly {
+		tok, ok, err := parsePPUATFlag(ppuatHex)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			return tok, nil
+		}
+	}
+	pin, err := a.Prompter.Secret("FIDO2_PIN", "FIDO2 PIN: ")
+	if err != nil {
+		return nil, err
+	}
+	defer clear(pin)
+	return c.GetPINToken(ctx, pin, ctap.PermCredentialManagement, "")
+}
+
+func parsePPUATFlag(flagVal string) (*ctap.PINToken, bool, error) {
+	hexStr := strings.TrimSpace(flagVal)
+	if hexStr == "" {
+		hexStr = strings.TrimSpace(os.Getenv("FIDO2_PPUAT"))
+	}
+	if hexStr == "" {
+		return nil, false, nil
+	}
+	raw, err := hex.DecodeString(hexStr)
+	if err != nil || (len(raw) != 16 && len(raw) != 32) {
+		clear(raw)
+		return nil, false, clierr.Usage("invalid --ppuat hex token (expected 32 bytes / 64 hex chars)")
+	}
+	defer clear(raw)
+	return ctap.NewPersistentPINToken(raw), true, nil
+}
+
+func parseHMACSecretFlags(salt1Hex, salt2Hex string) (*ctap.HMACSecretInput, error) {
+	s1Hex := strings.TrimSpace(salt1Hex)
+	s2Hex := strings.TrimSpace(salt2Hex)
+	if s1Hex == "" && s2Hex == "" {
+		return nil, nil
+	}
+	if s1Hex == "" {
+		return nil, clierr.Usage("--salt2 requires --salt")
+	}
+	s1, err := hex.DecodeString(s1Hex)
+	if err != nil || len(s1) != 32 {
+		return nil, clierr.Usage("--salt must be 32 bytes (64 hex chars)")
+	}
+	var s2 []byte
+	if s2Hex != "" {
+		s2, err = hex.DecodeString(s2Hex)
+		if err != nil || len(s2) != 32 {
+			return nil, clierr.Usage("--salt2 must be 32 bytes (64 hex chars)")
+		}
+	}
+	return &ctap.HMACSecretInput{Salt1: s1, Salt2: s2}, nil
+}
+
+func formatConfigCommand(id uint) string {
+	switch id {
+	case ctap.ConfigCmdEnableEnterpriseAttestation:
+		return "enableEnterpriseAttestation (1)"
+	case ctap.ConfigCmdToggleAlwaysUV:
+		return "toggleAlwaysUv (2)"
+	case ctap.ConfigCmdSetMinPINLength:
+		return "setMinPINLength (3)"
+	case ctap.ConfigCmdEnableLongTouchForReset:
+		return "enableLongTouchForReset (4)"
+	case ctap.ConfigCmdVendorPrototype:
+		return "vendorPrototype (255)"
+	default:
+		return strconv.FormatUint(uint64(id), 10)
+	}
 }
 
 func waitForFIDOReinsert(ctx context.Context, before []hid.DeviceInfo, errW interface{ Write([]byte) (int, error) }) (string, error) {

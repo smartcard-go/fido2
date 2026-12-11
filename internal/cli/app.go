@@ -1,6 +1,6 @@
 // Package cli implements a simple, idiomatic Cobra CLI for any FIDO/CTAP
-// security key (CTAP 1.0/U2F, CTAP 2.0, CTAP 2.1-PRE, CTAP 2.1, and CTAP 2.2)
-// over USB HID or ISO/IEC 7816-4 NFC.
+// security key (CTAP 1.0/U2F, CTAP 2.0, CTAP 2.1-PRE, CTAP 2.1, and CTAP 2.3)
+// over USB HID or ISO/IEC 7816-4 NFC/CCID.
 package cli
 
 import (
@@ -76,8 +76,8 @@ func (a *App) rootCmd() *cobra.Command {
 		Use:   "fido2",
 		Short: "Inspect and manage any FIDO / CTAP security key over USB HID or NFC",
 		Long: "fido2 is a general-purpose pure-Go CLI for any FIDO/CTAP authenticator " +
-			"(CTAP 1.0/U2F, CTAP 2.0, CTAP 2.1-PRE, CTAP 2.1, and CTAP 2.2) over " +
-			"USB HID or ISO/IEC 7816-4 NFC.",
+			"(CTAP 1.0/U2F, CTAP 2.0, CTAP 2.1-PRE, CTAP 2.1, and CTAP 2.3) over " +
+			"USB HID or ISO/IEC 7816-4 NFC/CCID.",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
