@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/smartcard-go/clikit/clierr"
@@ -934,12 +935,17 @@ func waitForFIDOReinsert(ctx context.Context, before []hid.DeviceInfo, errW inte
 func (a *App) resetReinsertedHID(ctx context.Context, path string) error {
 	deadline := time.Now().Add(3 * time.Second)
 	for {
-		err := ctap.WithDescriptor(ctx, ctap.DeviceDescriptor{Transport: ctap.TransportHID, Path: path}, func(c *ctap.Client) error {
-			if a.Err != nil {
-				_, _ = fmt.Fprintln(a.Err, "Touch your authenticator to confirm reset...")
+		var touchOnce sync.Once
+		hidOpt := ctap.WithKeepAlive(func(st ctap.KeepAliveStatus) {
+			if st == ctap.KeepAliveUPNeeded && a.Err != nil {
+				touchOnce.Do(func() {
+					_, _ = fmt.Fprintln(a.Err, "Touch your authenticator...")
+				})
 			}
-			return c.Reset(ctx)
 		})
+		err := ctap.WithDescriptor(ctx, ctap.DeviceDescriptor{Transport: ctap.TransportHID, Path: path}, func(c *ctap.Client) error {
+			return c.Reset(ctx)
+		}, hidOpt)
 		if err == nil {
 			return nil
 		}
