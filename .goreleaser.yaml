@@ -5,7 +5,7 @@ project_name: fido2
 
 before:
   hooks:
-    - sh -c 'mkdir -p dist/completions && go run . completion bash > dist/completions/fido2.bash && go run . completion zsh > dist/completions/_fido2 && go run . completion fish > dist/completions/fido2.fish'
+    - sh -c 'mkdir -p .completions && go run . completion bash > .completions/fido2.bash && go run . completion zsh > .completions/_fido2 && go run . completion fish > .completions/fido2.fish'
 
 builds:
   - id: fido2
@@ -28,7 +28,7 @@ archives:
     files:
       - LICENSE
       - README.md
-      - src: dist/completions/*
+      - src: .completions/*
         dst: completions
         strip_parent: true
     name_template: >-
@@ -64,11 +64,11 @@ nfpms:
       - src: LICENSE
         dst: /usr/share/doc/fido2/LICENSE
         type: license
-      - src: dist/completions/fido2.bash
+      - src: .completions/fido2.bash
         dst: /usr/share/bash-completion/completions/fido2
-      - src: dist/completions/_fido2
+      - src: .completions/_fido2
         dst: /usr/share/zsh/vendor-completions/_fido2
-      - src: dist/completions/fido2.fish
+      - src: .completions/fido2.fish
         dst: /usr/share/fish/vendor_completions.d/fido2.fish
   - <<: *package
     id: rpm
