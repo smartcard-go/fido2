@@ -4,7 +4,7 @@
 // RFC 9864 fully-specified COSE algorithms, RFC 9964 post-quantum ML-DSA keys,
 // and WebAuthn Level 3 compound attestation.
 //
-// Both the standalone fido2 CLI and vendor-specific CLIs (such as yubikey fido)
+// Both the standalone fido2 CLI and vendor-specific wrapper CLIs
 // mount [Commands] with their own transport discovery and secret-prompting
 // [Hooks].
 package fidocmd
@@ -112,8 +112,8 @@ func Commands(h Hooks) []*cobra.Command {
 }
 
 // Examples returns CLI usage examples keyed by subcommand path relative to
-// prefix (for example prefix="" for standalone fido2 or prefix="fido" under yubikey).
-// The binary invocation prefix is bin (for example "fido2" or "yubikey fido").
+// prefix (for example "" for standalone fido2 or "fido" when nested under a parent CLI).
+// The binary invocation prefix is bin (for example "fido2" or "mycli fido").
 func Examples(keyPrefix, bin string) map[string]string {
 	k := func(sub string) string {
 		if keyPrefix == "" {
