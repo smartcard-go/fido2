@@ -1,6 +1,6 @@
 module github.com/smartcard-go/fido2
 
-go 1.27
+go 1.27.5
 
 require (
 	github.com/smartcard-go/clikit v0.1.0
@@ -31,3 +31,5 @@ require (
 	golang.org/x/term v0.49.0 // indirect
 	golang.org/x/text v0.45.0 // indirect
 )
+
+godebug tlskex=no256ecc
