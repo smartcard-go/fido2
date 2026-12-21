@@ -3,7 +3,7 @@ module github.com/smartcard-go/fido2
 go 1.27.5
 
 require (
-	github.com/smartcard-go/clikit v0.1.0
+	github.com/smartcard-go/clikit v0.1.2
 	github.com/smartcard-go/ctap v0.1.0
 	github.com/smartcard-go/hid v0.1.0
 	github.com/smartcard-go/pcsc v0.1.0
